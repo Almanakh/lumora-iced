@@ -33,6 +33,9 @@ mod error;
 mod proxy;
 mod window;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod recovery;
+
 pub use clipboard::Clipboard;
 pub use error::Error;
 pub use proxy::Proxy;
@@ -40,7 +43,7 @@ pub use proxy::Proxy;
 use crate::core::mouse;
 use crate::core::renderer;
 use crate::core::theme;
-use crate::core::time::Instant;
+use crate::core::time::{Duration, Instant};
 use crate::core::widget::operation;
 use crate::core::{Point, Size};
 use crate::futures::futures::channel::mpsc;
@@ -516,12 +519,16 @@ async fn run_instance<P>(
     let mut is_window_opening = !is_daemon;
 
     let mut compositor = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut recovery = recovery::Recovery::default();
     let mut events = Vec::new();
     let mut messages = Vec::new();
     let mut actions = 0;
 
     let mut ui_caches = FxHashMap::default();
-    let mut user_interfaces = ManuallyDrop::new(FxHashMap::default());
+    let mut user_interfaces: ManuallyDrop<
+        FxHashMap<_, UserInterface<'_, _, _, P::Renderer>>,
+    > = ManuallyDrop::new(FxHashMap::default());
     let mut clipboard = Clipboard::unconnected();
 
     #[cfg(all(feature = "linux-theme-detection", target_os = "linux"))]
@@ -546,7 +553,7 @@ async fn run_instance<P>(
             .enter(|| {
                 mundy::Preferences::once_blocking(
                     mundy::Interest::ColorScheme,
-                    core::time::Duration::from_millis(200),
+                    Duration::from_millis(200),
                 )
             })
             .map(|preferences| to_mode(preferences.color_scheme))
@@ -571,6 +578,41 @@ async fn run_instance<P>(
         let Some(event) = event else {
             break;
         };
+
+        // Whatever the event is, it may need the graphics card. And a window
+        // at rest learns this way that its card is gone.
+        #[cfg(not(target_arch = "wasm32"))]
+        match recovery.check(
+            &mut compositor,
+            &mut window_manager,
+            &mut runtime,
+            graphics_settings,
+            &display_handle,
+            &proxy,
+        ) {
+            Ok(false) => {}
+            Ok(true) => {
+                // The event may be a wish to see a window as it is
+                for (id, window) in window_manager.iter_mut() {
+                    let Some(interface) = user_interfaces.get_mut(&id) else {
+                        continue;
+                    };
+
+                    interface.draw(
+                        &mut window.renderer,
+                        window.state.theme(),
+                        &renderer::Style {
+                            text_color: window.state.text_color(),
+                        },
+                        window.state.cursor(),
+                    );
+                }
+            }
+            Err(error) => {
+                let _ = control_sender.start_send(Control::Crash(error.into()));
+                continue;
+            }
+        }
 
         match event {
             Event::WindowCreated {
@@ -707,6 +749,7 @@ async fn run_instance<P>(
                         position: window.position(),
                         size: window.logical_size(),
                     }),
+                    window.state.cursor(),
                 ));
 
                 if clipboard.window_id().is_none() {
@@ -790,6 +833,34 @@ async fn run_instance<P>(
                             continue;
                         }
 
+                        // Lumora: the frame is built when the screen can take it, from
+                        // the events that have come by then
+                        let raw = Arc::downgrade(&window.raw);
+                        if !current_compositor.is_screen_ready(
+                            &mut window.renderer,
+                            &window.surface,
+                            || {
+                                window
+                                    .raw
+                                    .current_monitor()
+                                    .and_then(|monitor| {
+                                        monitor.refresh_rate_millihertz()
+                                    })
+                                    // Windows says 0 or 1 Hz when it does not know
+                                    .filter(|rate| *rate >= 20_000)
+                                    .map(|rate| {
+                                        Duration::from_secs(1000) / rate
+                                    })
+                            },
+                            move || {
+                                if let Some(window) = raw.upgrade() {
+                                    window.request_redraw();
+                                }
+                            },
+                        ) {
+                            continue;
+                        }
+
                         // Window was resized between redraws
                         if window.surface_version
                             != window.state.surface_version()
@@ -855,7 +926,12 @@ async fn run_instance<P>(
 
                             redraw_count += 1;
 
-                            if !messages.is_empty() {
+                            if !messages.is_empty()
+                                || matches!(
+                                    state,
+                                    user_interface::State::Outdated
+                                )
+                            {
                                 let caches: FxHashMap<_, _> =
                                     ManuallyDrop::into_inner(user_interfaces)
                                         .into_iter()
@@ -870,12 +946,20 @@ async fn run_instance<P>(
                                     &mut messages,
                                 );
 
+                                let sizes = logical_sizes(&mut window_manager);
+
                                 user_interfaces =
                                     ManuallyDrop::new(build_user_interfaces(
                                         &program,
                                         &mut window_manager,
                                         caches,
                                     ));
+
+                                notify_rescaled(
+                                    &sizes,
+                                    &mut window_manager,
+                                    &mut events,
+                                );
 
                                 for action in actions {
                                     // Defer all window actions to avoid compositor
@@ -1005,13 +1089,15 @@ async fn run_instance<P>(
                                     let physical_size =
                                         window.state.physical_size();
 
-                                    if error == compositor::SurfaceError::Lost {
-                                        window.surface = current_compositor
-                                            .create_surface(
-                                                window.raw.clone(),
-                                                physical_size.width,
-                                                physical_size.height,
-                                            );
+                                    if current_compositor.is_lost() {
+                                        // All of it is made anew before the
+                                        // next frame, not the surface alone
+                                    } else if error
+                                        == compositor::SurfaceError::Lost
+                                    {
+                                        window.recreate_surface(
+                                            current_compositor,
+                                        );
                                     } else {
                                         current_compositor.configure_surface(
                                             &mut window.surface,
@@ -1022,18 +1108,37 @@ async fn run_instance<P>(
 
                                     window.raw.request_redraw();
                                 }
-                                _ => {
+                                compositor::SurfaceError::Timeout => {
                                     present_span.finish();
 
-                                    log::error!(
-                                        "Error {error:?} when \
-                                        presenting surface."
-                                    );
+                                    window.raw.request_redraw();
+                                }
+                                compositor::SurfaceError::Other => {
+                                    present_span.finish();
 
-                                    // Try rendering all windows again next frame.
-                                    for (_id, window) in
-                                        window_manager.iter_mut()
-                                    {
+                                    // Recreate at most once a second, and do not
+                                    // request a redraw in between, so a surface
+                                    // that keeps failing cannot spin the loop.
+                                    let due = window
+                                        .last_surface_recreate
+                                        .is_none_or(|at| {
+                                            at.elapsed()
+                                                > Duration::from_secs(1)
+                                        });
+
+                                    if due {
+                                        window.last_surface_recreate =
+                                            Some(Instant::now());
+
+                                        log::warn!(
+                                            "Error {error:?} when presenting \
+                                            surface. Recreating it."
+                                        );
+
+                                        window.recreate_surface(
+                                            current_compositor,
+                                        );
+
                                         window.raw.request_redraw();
                                     }
                                 }
@@ -1108,18 +1213,26 @@ async fn run_instance<P>(
                                 &mut system_theme,
                             );
                         } else {
-                            window.state.update(
-                                &program,
-                                &window.raw,
-                                &window_event,
-                            );
+                            for window_event in window
+                                .state
+                                .complete(&window.raw, window_event)
+                                .into_iter()
+                                .flatten()
+                            {
+                                window.state.update(
+                                    &program,
+                                    &window.raw,
+                                    &window_event,
+                                );
 
-                            if let Some(event) = conversion::window_event(
-                                window_event,
-                                window.state.scale_factor(),
-                                window.state.modifiers(),
-                            ) {
-                                events.push((id, event));
+                                if let Some(event) = conversion::window_event(
+                                    window_event,
+                                    window.state.scale_factor(),
+                                    window.state.modifiers(),
+                                ) {
+                                    let cursor = window.state.cursor();
+                                    events.push((id, event, cursor));
+                                }
                             }
                         }
                     }
@@ -1141,26 +1254,28 @@ async fn run_instance<P>(
                         for (id, window) in window_manager.iter_mut() {
                             let interact_span = debug::interact(id);
                             let mut window_events = vec![];
+                            let mut cursors = vec![];
 
-                            events.retain(|(window_id, event)| {
+                            events.retain(|(window_id, event, cursor)| {
                                 if *window_id == id {
                                     window_events.push(event.clone());
+                                    cursors.push(*cursor);
                                     false
                                 } else {
                                     true
                                 }
                             });
 
-                            if window_events.is_empty() && messages.is_empty() {
+                            if window_events.is_empty() {
                                 continue;
                             }
 
                             let (ui_state, statuses) = user_interfaces
                                 .get_mut(&id)
                                 .expect("Get user interface")
-                                .update(
+                                .update_each(
                                     &window_events,
-                                    window.state.cursor(),
+                                    &cursors,
                                     &mut window.renderer,
                                     &mut clipboard,
                                     &mut messages,
@@ -1205,7 +1320,7 @@ async fn run_instance<P>(
                             interact_span.finish();
                         }
 
-                        for (id, event) in events.drain(..) {
+                        for (id, event, _cursor) in events.drain(..) {
                             runtime.broadcast(
                                 subscription::Event::Interaction {
                                     window: id,
@@ -1228,12 +1343,20 @@ async fn run_instance<P>(
                                 &mut messages,
                             );
 
+                            let sizes = logical_sizes(&mut window_manager);
+
                             user_interfaces =
                                 ManuallyDrop::new(build_user_interfaces(
                                     &program,
                                     &mut window_manager,
                                     cached_interfaces,
                                 ));
+
+                            notify_rescaled(
+                                &sizes,
+                                &mut window_manager,
+                                &mut events,
+                            );
 
                             for action in actions {
                                 run_action(
@@ -1351,7 +1474,7 @@ fn run_action<'a, P, C>(
     program: &'a program::Instance<P>,
     runtime: &mut Runtime<P::Executor, Proxy<P::Message>, Action<P::Message>>,
     compositor: &mut Option<C>,
-    events: &mut Vec<(window::Id, core::Event)>,
+    events: &mut Vec<Happened>,
     messages: &mut Vec<P::Message>,
     clipboard: &mut Clipboard,
     control_sender: &mut mpsc::UnboundedSender<Control>,
@@ -1416,6 +1539,7 @@ fn run_action<'a, P, C>(
                     events.push((
                         id,
                         core::Event::Window(core::window::Event::Closed),
+                        mouse::Cursor::Unavailable,
                     ));
                 }
 
@@ -1812,6 +1936,49 @@ fn run_action<'a, P, C>(
             control_sender
                 .start_send(Control::Exit)
                 .expect("Send control action");
+        }
+    }
+}
+
+/// An event of a window that has not been given to its widgets yet, and where
+/// the mouse was at that moment.
+type Happened = (window::Id, core::Event, mouse::Cursor);
+
+/// The logical size of every window.
+fn logical_sizes<P: Program, C>(
+    window_manager: &mut WindowManager<P, C>,
+) -> Vec<(window::Id, Size)>
+where
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    window_manager
+        .iter_mut()
+        .map(|(id, window)| (id, window.state.logical_size()))
+        .collect()
+}
+
+/// A new scale factor of the [`Program`] changes the logical size of a window
+/// while the window itself stays, so the system says nothing. The program and
+/// its widgets are told here. The windows are redrawn after a rebuild anyway,
+/// and that wakes the loop for the new events.
+fn notify_rescaled<P: Program, C>(
+    before: &[(window::Id, Size)],
+    window_manager: &mut WindowManager<P, C>,
+    events: &mut Vec<Happened>,
+) where
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    for (id, window) in window_manager.iter_mut() {
+        let size = window.state.logical_size();
+
+        if before.iter().any(|(old, was)| *old == id && *was != size) {
+            events.push((
+                id,
+                core::Event::Window(window::Event::Resized(size)),
+                window.state.cursor(),
+            ));
         }
     }
 }

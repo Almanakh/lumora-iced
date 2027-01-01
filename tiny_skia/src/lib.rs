@@ -38,6 +38,7 @@ use crate::core::{
 use crate::engine::Engine;
 use crate::graphics::Viewport;
 use crate::graphics::compositor;
+use crate::graphics::cover::{Cover, Plate, Seen};
 use crate::graphics::text::{Editor, Paragraph};
 
 /// A [`tiny-skia`] graphics renderer for [`iced`].
@@ -50,6 +51,8 @@ pub struct Renderer {
     default_text_size: Pixels,
     layers: layer::Stack,
     engine: Engine, // TODO: Shared engine
+    // Lumora: which plates are seen.
+    cover: Cover,
 }
 
 impl Renderer {
@@ -59,6 +62,7 @@ impl Renderer {
             default_text_size,
             layers: layer::Stack::new(),
             engine: Engine::new(),
+            cover: Cover::default(),
         }
     }
 
@@ -90,6 +94,25 @@ impl Renderer {
             Rectangle::with_size(viewport.logical_size()) * scale_factor;
 
         self.layers.flush();
+
+        // Lumora: only of the plates that are painted anew.
+        if let Some(changed) = damage
+            .iter()
+            .map(|piece| whole_pixels(*piece * scale_factor))
+            .reduce(|a, b| a.union(&b))
+        {
+            self.cover.look(
+                self.layers.as_slice(),
+                self.layers.groups(),
+                scale_factor,
+                changed,
+                |layer| {
+                    layer.quads.iter().map(|(quad, background)| {
+                        Plate::new(quad, background.into())
+                    })
+                },
+            );
+        }
 
         // Lumora: the mask of the piece itself, beside the mask of a layer in it.
         let mut piece_mask = None;
@@ -148,6 +171,7 @@ impl Renderer {
                 self.layers.as_slice(),
                 self.layers.groups(),
                 None,
+                Some(&self.cover),
                 &mut self.engine,
                 pixels,
                 clip_mask,
@@ -168,6 +192,7 @@ fn draw_layers(
     layers: &[Layer],
     groups: &[graphics::layer::Group],
     inside: Option<usize>,
+    cover: Option<&Cover>,
     engine: &mut Engine,
     pixels: &mut tiny_skia::PixmapMut<'_>,
     clip_mask: &mut engine::ClipMask<'_>,
@@ -190,7 +215,7 @@ fn draw_layers(
         let group = next.next();
         let end = group.map_or(last, |(_, group)| group.layers.start);
 
-        for layer in &layers[at..end] {
+        for (index, layer) in layers.iter().enumerate().take(end).skip(at) {
             // Lumora: the layer on the screen, not cut by the piece; what cuts
             // what is in `Piece`.
             let Some(layer_bounds) = (layer.bounds * transformation)
@@ -206,10 +231,15 @@ fn draw_layers(
 
             if !layer.quads.is_empty() {
                 let render_span = debug::render(debug::Primitive::Quad);
-                for (quad, background) in &layer.quads {
+                for (number, (quad, background)) in
+                    layer.quads.iter().enumerate()
+                {
                     engine.draw_quad(
                         quad,
                         background,
+                        cover.map_or(Seen::Whole, |cover| {
+                            cover.seen(index, number)
+                        }),
                         transformation,
                         pixels,
                         clip_mask,
@@ -365,6 +395,7 @@ fn draw_group(
                 layers,
                 groups,
                 Some(number),
+                None,
                 engine,
                 &mut picture.as_mut(),
                 &mut engine::ClipMask::new(&mut mask),

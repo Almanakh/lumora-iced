@@ -7,12 +7,15 @@ use solid::Solid;
 use crate::core::{Background, Rectangle, Transformation};
 use crate::graphics;
 use crate::graphics::color;
+use crate::graphics::cover::{Fill, Plate, Seen};
 
 use bytemuck::{Pod, Zeroable};
 
 use std::mem;
+use std::ops::Range;
 
-const INITIAL_INSTANCES: usize = 2_000;
+// A small window needs no more, and a buffer doubles when it is full.
+const INITIAL_INSTANCES: usize = 32;
 
 /// The properties of a quad.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -46,6 +49,31 @@ pub struct Quad {
     pub snap: u32,
 }
 
+impl Quad {
+    fn bounds(&self) -> Rectangle {
+        Rectangle::new(self.position.into(), self.size.into())
+    }
+
+    fn shadow(&self) -> Option<Rectangle> {
+        let [x, y] = self.shadow_offset;
+
+        (self.shadow_color.components()[3] > 0.0).then(|| {
+            (self.bounds() + crate::core::Vector::new(x, y))
+                .expand(self.shadow_blur_radius)
+        })
+    }
+
+    fn plate(&self, fill: Fill) -> Plate {
+        Plate {
+            bounds: self.bounds(),
+            shadow: self.shadow(),
+            radius: self.border_radius.into_iter().fold(0.0, f32::max),
+            border: self.border_width,
+            fill,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     solid: solid::Pipeline,
@@ -53,10 +81,20 @@ pub struct Pipeline {
     constant_layout: wgpu::BindGroupLayout,
 }
 
+/// A quad paints only inside of its `clip`: the left, top, right and bottom
+/// pixels of the screen. This one is the whole screen.
+const UNCUT: [u16; 4] = [0, 0, u16::MAX, u16::MAX];
+
+/// The quads of all the layers of a frame go to the graphics card at once, in one
+/// buffer of a kind. Every layer used to have its own buffers, and to send them on its own.
 #[derive(Default)]
 pub struct State {
-    layers: Vec<Layer>,
-    prepare_layer: usize,
+    solids: Vec<Solid>,
+    gradients: Vec<Gradient>,
+    runs: Vec<Run>,
+    /// The runs of every prepared layer.
+    layers: Vec<Range<usize>>,
+    buffers: Option<Buffers>,
 }
 
 impl State {
@@ -64,25 +102,90 @@ impl State {
         Self::default()
     }
 
-    pub fn prepare(
+    /// Adds the quads of the next layer. `seen` tells what is seen of the quad with a number.
+    pub fn prepare<'a>(
+        &mut self,
+        quads: &Batch,
+        seen: impl Fn(usize) -> Seen<'a>,
+    ) {
+        let start = self.runs.len();
+        let mut number = 0;
+
+        for Run { kind, range } in &quads.runs {
+            let first = self.count(*kind);
+
+            for quad in range.clone() {
+                match seen(number) {
+                    Seen::Whole => self.add(quads, *kind, quad, UNCUT),
+                    Seen::Nothing => {}
+                    Seen::Pieces(pieces) => {
+                        for piece in pieces {
+                            self.add(quads, *kind, quad, pixels(piece));
+                        }
+                    }
+                }
+                number += 1;
+            }
+
+            let last = self.count(*kind);
+            if first < last {
+                self.runs.push(Run {
+                    kind: *kind,
+                    range: first..last,
+                });
+            }
+        }
+
+        self.layers.push(start..self.runs.len());
+    }
+
+    fn count(&self, kind: Kind) -> usize {
+        match kind {
+            Kind::Solid => self.solids.len(),
+            Kind::Gradient => self.gradients.len(),
+        }
+    }
+
+    fn add(&mut self, quads: &Batch, kind: Kind, quad: usize, clip: [u16; 4]) {
+        match kind {
+            Kind::Solid => self.solids.push(Solid {
+                clip,
+                ..quads.solids[quad]
+            }),
+            Kind::Gradient => self.gradients.push(Gradient {
+                clip,
+                ..quads.gradients[quad]
+            }),
+        }
+    }
+
+    /// Sends the quads of the prepared layers to the graphics card.
+    pub fn upload(
         &mut self,
         pipeline: &Pipeline,
         device: &wgpu::Device,
         belt: &mut wgpu::util::StagingBelt,
         encoder: &mut wgpu::CommandEncoder,
-        quads: &Batch,
         transformation: Transformation,
         scale: f32,
     ) {
-        if self.layers.len() <= self.prepare_layer {
-            self.layers
-                .push(Layer::new(device, &pipeline.constant_layout));
+        if self.runs.is_empty() {
+            return;
         }
 
-        let layer = &mut self.layers[self.prepare_layer];
-        layer.prepare(device, encoder, belt, quads, transformation, scale);
-
-        self.prepare_layer += 1;
+        self.buffers
+            .get_or_insert_with(|| {
+                Buffers::new(device, &pipeline.constant_layout)
+            })
+            .write(
+                device,
+                encoder,
+                belt,
+                &self.solids,
+                &self.gradients,
+                transformation,
+                scale,
+            );
     }
 
     pub fn render<'a>(
@@ -90,50 +193,59 @@ impl State {
         pipeline: &'a Pipeline,
         layer: usize,
         bounds: Rectangle<u32>,
-        quads: &Batch,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) {
-        if let Some(layer) = self.layers.get(layer) {
-            render_pass.set_scissor_rect(
-                bounds.x,
-                bounds.y,
-                bounds.width,
-                bounds.height,
-            );
+        let Some((buffers, layer)) =
+            self.buffers.as_ref().zip(self.layers.get(layer))
+        else {
+            return;
+        };
 
-            let mut solid_offset = 0;
-            let mut gradient_offset = 0;
+        if layer.is_empty() {
+            return;
+        }
 
-            for (kind, count) in &quads.order {
-                match kind {
-                    Kind::Solid => {
-                        pipeline.solid.render(
-                            render_pass,
-                            &layer.constants,
-                            &layer.solid,
-                            solid_offset..(solid_offset + count),
-                        );
+        render_pass.set_scissor_rect(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+        );
 
-                        solid_offset += count;
-                    }
-                    Kind::Gradient => {
-                        pipeline.gradient.render(
-                            render_pass,
-                            &layer.constants,
-                            &layer.gradient,
-                            gradient_offset..(gradient_offset + count),
-                        );
-
-                        gradient_offset += count;
-                    }
-                }
+        for Run { kind, range } in &self.runs[layer.clone()] {
+            match kind {
+                Kind::Solid => pipeline.solid.render(
+                    render_pass,
+                    &buffers.constants,
+                    &buffers.solid,
+                    range.clone(),
+                ),
+                Kind::Gradient => pipeline.gradient.render(
+                    render_pass,
+                    &buffers.constants,
+                    &buffers.gradient,
+                    range.clone(),
+                ),
             }
         }
     }
 
     pub fn trim(&mut self) {
-        self.prepare_layer = 0;
+        self.solids.clear();
+        self.gradients.clear();
+        self.runs.clear();
+        self.layers.clear();
     }
+}
+
+/// A piece of a quad as its clip. No screen is as wide as 65 535 pixels.
+fn pixels(piece: &Rectangle) -> [u16; 4] {
+    [
+        piece.x as u16,
+        piece.y as u16,
+        (piece.x + piece.width) as u16,
+        (piece.y + piece.height) as u16,
+    ]
 }
 
 impl Pipeline {
@@ -164,15 +276,15 @@ impl Pipeline {
 }
 
 #[derive(Debug)]
-pub struct Layer {
+struct Buffers {
     constants: wgpu::BindGroup,
     constants_buffer: wgpu::Buffer,
     solid: solid::Layer,
     gradient: gradient::Layer,
 }
 
-impl Layer {
-    pub fn new(
+impl Buffers {
+    fn new(
         device: &wgpu::Device,
         constant_layout: &wgpu::BindGroupLayout,
     ) -> Self {
@@ -200,32 +312,13 @@ impl Layer {
         }
     }
 
-    pub fn prepare(
+    fn write(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
-        quads: &Batch,
-        transformation: Transformation,
-        scale: f32,
-    ) {
-        self.update(device, encoder, belt, transformation, scale);
-
-        if !quads.solids.is_empty() {
-            self.solid.prepare(device, encoder, belt, &quads.solids);
-        }
-
-        if !quads.gradients.is_empty() {
-            self.gradient
-                .prepare(device, encoder, belt, &quads.gradients);
-        }
-    }
-
-    pub fn update(
-        &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        belt: &mut wgpu::util::StagingBelt,
+        solids: &[Solid],
+        gradients: &[Gradient],
         transformation: Transformation,
         scale: f32,
     ) {
@@ -240,6 +333,14 @@ impl Layer {
             device,
         )
         .copy_from_slice(bytes);
+
+        if !solids.is_empty() {
+            self.solid.prepare(device, encoder, belt, solids);
+        }
+
+        if !gradients.is_empty() {
+            self.gradient.prepare(device, encoder, belt, gradients);
+        }
     }
 }
 
@@ -253,11 +354,15 @@ pub struct Batch {
     gradients: Vec<Gradient>,
 
     /// The quad order of the [`Layer`].
-    order: Order,
+    runs: Vec<Run>,
 }
 
-/// The quad order of a [`Layer`]; stored as a tuple of the quad type & its count.
-type Order = Vec<(Kind, usize)>;
+/// Quads of one kind drawn one after another.
+#[derive(Debug, Clone)]
+struct Run {
+    kind: Kind,
+    range: Range<usize>,
+}
 
 impl Batch {
     /// Returns true if there are no quads of any type in [`Quads`].
@@ -272,6 +377,7 @@ impl Batch {
                 self.solids.push(Solid {
                     color: color::pack(*color),
                     quad,
+                    clip: UNCUT,
                 });
 
                 Kind::Solid
@@ -283,20 +389,45 @@ impl Batch {
                         Rectangle::new(quad.position.into(), quad.size.into()),
                     ),
                     quad,
+                    clip: UNCUT,
                 });
 
                 Kind::Gradient
             }
         };
 
-        match self.order.last_mut() {
-            Some((last_kind, count)) if kind == *last_kind => {
-                *count += 1;
+        let last = match kind {
+            Kind::Solid => self.solids.len(),
+            Kind::Gradient => self.gradients.len(),
+        };
+
+        match self.runs.last_mut() {
+            Some(run) if run.kind == kind => {
+                run.range.end = last;
             }
             _ => {
-                self.order.push((kind, 1));
+                self.runs.push(Run {
+                    kind,
+                    range: last - 1..last,
+                });
             }
         }
+    }
+
+    /// The quads as plates, in the order they are painted. The shader adds noise to
+    /// a gradient, to its opacity too, so a gradient is never quite opaque nor quite clear.
+    pub fn plates(&self) -> impl DoubleEndedIterator<Item = Plate> {
+        self.runs.iter().flat_map(move |Run { kind, range }| {
+            range.clone().map(move |quad| match kind {
+                Kind::Solid => {
+                    let Solid { quad, color, .. } = &self.solids[quad];
+                    quad.plate(Fill::of(color.components()[3]))
+                }
+                Kind::Gradient => {
+                    self.gradients[quad].quad.plate(Fill::Through)
+                }
+            })
+        })
     }
 
     /// Where the quads put their paint, their shadows included.
@@ -306,31 +437,33 @@ impl Batch {
             .map(|solid| &solid.quad)
             .chain(self.gradients.iter().map(|gradient| &gradient.quad))
             .map(|quad| {
-                let bounds =
-                    Rectangle::new(quad.position.into(), quad.size.into());
+                let bounds = quad.bounds();
 
-                if quad.shadow_color.components()[3] <= 0.0 {
-                    bounds
-                } else {
-                    let [x, y] = quad.shadow_offset;
-                    bounds.union(
-                        &(bounds + crate::core::Vector::new(x, y))
-                            .expand(quad.shadow_blur_radius),
-                    )
-                }
+                quad.shadow().map_or(bounds, |shadow| bounds.union(&shadow))
             })
     }
 
     pub fn clear(&mut self) {
         self.solids.clear();
         self.gradients.clear();
-        self.order.clear();
+        self.runs.clear();
     }
 
     pub fn append(&mut self, batch: &mut Batch) {
+        for Run { kind, range } in batch.runs.drain(..) {
+            let before = match kind {
+                Kind::Solid => self.solids.len(),
+                Kind::Gradient => self.gradients.len(),
+            };
+
+            self.runs.push(Run {
+                kind,
+                range: before + range.start..before + range.end,
+            });
+        }
+
         self.solids.append(&mut batch.solids);
         self.gradients.append(&mut batch.gradients);
-        self.order.append(&mut batch.order);
     }
 }
 

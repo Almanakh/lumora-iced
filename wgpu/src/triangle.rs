@@ -11,8 +11,10 @@ use rustc_hash::FxHashMap;
 use std::collections::hash_map;
 use std::sync::Arc;
 
-const INITIAL_INDEX_COUNT: usize = 1_000;
-const INITIAL_VERTEX_COUNT: usize = 1_000;
+// Every mesh has its own, and most meshes are an icon: a buffer doubles when it
+// is full.
+const INITIAL_INDEX_COUNT: usize = 32;
+const INITIAL_VERTEX_COUNT: usize = 32;
 
 pub type Batch = Vec<Item>;
 

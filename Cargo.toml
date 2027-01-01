@@ -113,6 +113,14 @@ thiserror.workspace = true
 image.workspace = true
 image.optional = true
 
+# Lumora: an example that takes the graphics card away from itself.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.58", features = ["Win32_Graphics_Direct3D12"] }
+
+[[example]]
+name = "lost_card"
+required-features = ["wgpu", "canvas", "image-without-codecs", "advanced"]
+
 [profile.release-opt]
 inherits = "release"
 codegen-units = 1
@@ -228,6 +236,8 @@ web-time = "1.1"
 wgpu = { version = "27.0", default-features = false, features = ["std", "wgsl"] }
 # Lumora: not a new crate, wgpu is built from it; one name of it is not re-exported.
 wgpu-types = { version = "27.0", default-features = false }
+# Lumora: not a new crate, the tree has it already; the place of a press on Windows.
+windows-sys = "0.61"
 window_clipboard = { version = "0.5", default-features = false }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 

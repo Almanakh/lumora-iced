@@ -287,10 +287,10 @@ impl<T: Layer> Stack<T> {
                 }
 
                 // Candidate is not empty and can be merged into
+                current -= 1;
                 target = candidate;
                 target_start = start;
                 target_index = current;
-                current -= 1;
             }
 
             // We merge all the layers scanned into the target
@@ -353,8 +353,7 @@ pub fn area<T: Layer>(layers: &[T], groups: &[Group], group: usize) -> Area {
         for layer in &layers[at..other.layers.start] {
             content = join(content, layer.ink());
         }
-        content =
-            join(content, some(area(layers, groups, inside).painted));
+        content = join(content, some(area(layers, groups, inside).painted));
         at = other.layers.end;
     }
     for layer in &layers[at..this.layers.end] {

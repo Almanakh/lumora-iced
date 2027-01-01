@@ -1,17 +1,59 @@
 use crate::graphics::{Antialiasing, Shell};
 use crate::group;
+use crate::loss::Loss;
 use crate::primitive;
 use crate::quad;
 use crate::text;
 use crate::triangle;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+
+/// The graphics card a [`Renderer`](crate::Renderer) draws with.
+#[derive(Debug, Clone)]
+pub struct Card {
+    id: u64,
+    name: Arc<str>,
+    is_software: bool,
+}
+
+impl Card {
+    fn new(information: &wgpu::AdapterInfo) -> Self {
+        static CARDS: AtomicU64 = AtomicU64::new(0);
+
+        Self {
+            id: CARDS.fetch_add(1, Ordering::Relaxed),
+            name: information.name.as_str().into(),
+            is_software: information.device_type == wgpu::DeviceType::Cpu,
+        }
+    }
+
+    /// The number of the card in this program. Everything is made anew on a
+    /// card that was lost and has come back, so it gets another number: this is
+    /// how to find out that it was away.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The name its driver gives it.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether it is a program, and the processor draws after all.
+    pub fn is_software(&self) -> bool {
+        self.is_software
+    }
+}
 
 #[derive(Clone)]
 pub struct Engine {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     pub(crate) format: wgpu::TextureFormat,
+    /// Known only for a device of our own, see [`Loss::watch`].
+    pub(crate) loss: Loss,
+    pub(crate) card: Card,
 
     pub(crate) quad_pipeline: quad::Pipeline,
     pub(crate) text_pipeline: text::Pipeline,
@@ -34,6 +76,8 @@ impl Engine {
     ) -> Self {
         Self {
             format,
+            loss: Loss::default(),
+            card: Card::new(&_adapter.get_info()),
 
             quad_pipeline: quad::Pipeline::new(&device, format),
             text_pipeline: text::Pipeline::new(&device, &queue, format),
@@ -67,6 +111,7 @@ impl Engine {
             &self.device,
             &self.queue,
             &self._shell,
+            &self.loss,
         )
     }
 

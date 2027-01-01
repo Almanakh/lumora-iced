@@ -1,6 +1,7 @@
 use crate::core::{self, Size};
 use crate::graphics::Shell;
 use crate::image::atlas::{self, Atlas};
+use crate::loss::Loss;
 
 #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
 use worker::Worker;
@@ -18,6 +19,8 @@ pub struct Cache {
     vector: crate::image::vector::Cache,
     #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
     worker: Worker,
+    #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+    loss: Loss,
 }
 
 impl Cache {
@@ -27,10 +30,11 @@ impl Cache {
         backend: wgpu::Backend,
         layout: wgpu::BindGroupLayout,
         _shell: &Shell,
+        _loss: &Loss,
     ) -> Self {
         #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
         let worker =
-            Worker::new(device, _queue, backend, layout.clone(), _shell);
+            Worker::new(device, _queue, backend, layout.clone(), _shell, _loss);
 
         Self {
             atlas: Atlas::new(device, backend, layout),
@@ -44,6 +48,8 @@ impl Cache {
             vector: crate::image::vector::Cache::default(),
             #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
             worker,
+            #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+            loss: _loss.clone(),
         }
     }
 
@@ -366,6 +372,14 @@ impl Cache {
 impl Drop for Cache {
     fn drop(&mut self) {
         self.worker.quit();
+
+        // Those who wait for a picture would wait forever
+        if self.loss.is_noted() {
+            for callback in self.raster.pending.drain().flat_map(|(_, all)| all)
+            {
+                callback(Err(core::image::Error::OutOfMemory));
+            }
+        }
     }
 }
 
@@ -415,6 +429,7 @@ mod worker {
     use crate::graphics::Shell;
     use crate::image::atlas::{self, Atlas};
     use crate::image::raster;
+    use crate::loss::Loss;
 
     use std::sync::Arc;
     use std::sync::mpsc;
@@ -434,6 +449,7 @@ mod worker {
             backend: wgpu::Backend,
             texture_layout: wgpu::BindGroupLayout,
             shell: &Shell,
+            loss: &Loss,
         ) -> Self {
             let (jobs_sender, jobs_receiver) = mpsc::sync_channel(1_000);
             let (quit_sender, quit_receiver) = mpsc::sync_channel(1);
@@ -445,6 +461,7 @@ mod worker {
                 backend,
                 texture_layout,
                 shell: shell.clone(),
+                loss: loss.clone(),
                 belt: wgpu::util::StagingBelt::new(4 * 1024 * 1024),
                 jobs: jobs_receiver,
                 output: work_sender,
@@ -495,6 +512,7 @@ mod worker {
         backend: wgpu::Backend,
         texture_layout: wgpu::BindGroupLayout,
         shell: Shell,
+        loss: Loss,
         belt: wgpu::util::StagingBelt,
         jobs: mpsc::Receiver<Job>,
         output: mpsc::SyncSender<Work>,
@@ -536,6 +554,12 @@ mod worker {
                 let Ok(job) = self.jobs.recv() else {
                     return;
                 };
+
+                // Nothing is left for this thread to do on a lost card, and it
+                // must not hold it
+                if self.loss.has_happened(&self.device) {
+                    return;
+                }
 
                 match job {
                     Job::Load(handle) => {

@@ -3,8 +3,9 @@ use crate::core::{Color, Size};
 use crate::core::{mouse, theme, window};
 use crate::graphics::Viewport;
 use crate::program::{self, Program};
+use crate::window::place::{self, Place};
 
-use winit::event::{Touch, WindowEvent};
+use winit::event::WindowEvent;
 use winit::window::Window;
 
 use std::fmt::{Debug, Formatter};
@@ -18,7 +19,7 @@ where
     scale_factor: f32,
     viewport: Viewport,
     surface_version: u64,
-    cursor_position: Option<winit::dpi::PhysicalPosition<f64>>,
+    cursor_position: Place,
     modifiers: winit::keyboard::ModifiersState,
     theme: Option<P::Theme>,
     theme_mode: theme::Mode,
@@ -74,7 +75,7 @@ where
             scale_factor,
             viewport,
             surface_version: 0,
-            cursor_position: None,
+            cursor_position: Place::default(),
             modifiers: winit::keyboard::ModifiersState::default(),
             theme,
             theme_mode,
@@ -105,6 +106,7 @@ where
 
     pub fn cursor(&self) -> mouse::Cursor {
         self.cursor_position
+            .get()
             .map(|cursor_position| {
                 conversion::cursor_position(
                     cursor_position,
@@ -113,6 +115,16 @@ where
             })
             .map(mouse::Cursor::Available)
             .unwrap_or(mouse::Cursor::Unavailable)
+    }
+
+    /// Returns the event, and a move of the mouse beside it when the event
+    /// needs the place of the mouse and the window has not been told of it.
+    pub fn complete(
+        &self,
+        window: &Window,
+        event: WindowEvent,
+    ) -> [Option<WindowEvent>; 2] {
+        self.cursor_position.complete(event, || place::ask(window))
     }
 
     pub fn modifiers(&self) -> winit::keyboard::ModifiersState {
@@ -141,6 +153,8 @@ where
         window: &Window,
         event: &WindowEvent,
     ) {
+        self.cursor_position.update(event);
+
         match event {
             WindowEvent::Resized(new_size) => {
                 let size = Size::new(new_size.width, new_size.height);
@@ -162,15 +176,6 @@ where
                     *new_scale_factor as f32 * self.scale_factor,
                 );
                 self.surface_version += 1;
-            }
-            WindowEvent::CursorMoved { position, .. }
-            | WindowEvent::Touch(Touch {
-                location: position, ..
-            }) => {
-                self.cursor_position = Some(*position);
-            }
-            WindowEvent::CursorLeft { .. } => {
-                self.cursor_position = None;
             }
             WindowEvent::ModifiersChanged(new_modifiers) => {
                 self.modifiers = new_modifiers.state();

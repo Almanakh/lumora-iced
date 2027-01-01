@@ -35,6 +35,16 @@ pub trait Renderer: core::Renderer {
 
     /// Draws the given [`Self::Geometry`].
     fn draw_geometry(&mut self, geometry: Self::Geometry);
+
+    /// Returns whether the given [`Self::Geometry`] was made for this renderer.
+    ///
+    /// A program that has lost its graphics card may go on with a renderer of
+    /// another kind, and what it has kept in a [`Cache`] must be made anew.
+    fn can_draw(&self, geometry: &Self::Geometry) -> bool {
+        let _ = geometry;
+
+        true
+    }
 }
 
 #[cfg(debug_assertions)]

@@ -57,7 +57,25 @@ impl Pipeline {
         let width_scale = bounds.width / image.width() as f32;
         let height_scale = bounds.height / image.height() as f32;
 
-        let transform = transform.pre_scale(width_scale, height_scale);
+        // The place is a part of the transform: counted in pixels of the
+        // picture, it is lost when a small picture is drawn large
+        let transform = transform
+            .pre_translate(bounds.x, bounds.y)
+            .pre_scale(width_scale, height_scale);
+
+        // A picture as it is, on whole pixels, is copied
+        let (x, y, transform) = if transform.is_translate()
+            && transform.tx.fract() == 0.0
+            && transform.ty.fract() == 0.0
+        {
+            (
+                transform.tx as i32,
+                transform.ty as i32,
+                tiny_skia::Transform::identity(),
+            )
+        } else {
+            (0, 0, transform)
+        };
 
         let quality = match filter_method {
             raster::FilterMethod::Linear => tiny_skia::FilterQuality::Bilinear,
@@ -65,8 +83,8 @@ impl Pipeline {
         };
 
         pixels.draw_pixmap(
-            (bounds.x / width_scale) as i32,
-            (bounds.y / height_scale) as i32,
+            x,
+            y,
             image,
             &tiny_skia::PixmapPaint {
                 quality,
@@ -136,7 +154,7 @@ impl Pipeline {
 
 #[derive(Debug, Default)]
 struct Cache {
-    entries: FxHashMap<raster::Id, Option<Entry>>,
+    entries: FxHashMap<raster::Id, Result<Entry, raster::Error>>,
     hits: FxHashSet<raster::Id>,
 }
 
@@ -146,55 +164,23 @@ impl Cache {
         handle: &raster::Handle,
     ) -> Result<tiny_skia::PixmapRef<'_>, raster::Error> {
         let id = handle.id();
-
-        if let hash_map::Entry::Vacant(entry) = self.entries.entry(id) {
-            let image = match graphics::image::load(handle) {
-                Ok(image) => image,
-                Err(error) => {
-                    let _ = entry.insert(None);
-
-                    return Err(error);
-                }
-            };
-
-            if image.width() == 0 || image.height() == 0 {
-                return Err(raster::Error::Empty);
-            }
-
-            let mut buffer =
-                vec![0u32; image.width() as usize * image.height() as usize];
-
-            for (i, pixel) in image.pixels().enumerate() {
-                let [r, g, b, a] = pixel.0;
-
-                buffer[i] = bytemuck::cast(
-                    tiny_skia::ColorU8::from_rgba(b, g, r, a).premultiply(),
-                );
-            }
-
-            let _ = entry.insert(Some(Entry {
-                width: image.width(),
-                height: image.height(),
-                pixels: buffer,
-            }));
-        }
-
         let _ = self.hits.insert(id);
 
-        Ok(self
-            .entries
-            .get(&id)
-            .unwrap()
-            .as_ref()
-            .map(|entry| {
-                tiny_skia::PixmapRef::from_bytes(
-                    bytemuck::cast_slice(&entry.pixels),
-                    entry.width,
-                    entry.height,
-                )
-                .expect("Build pixmap from image bytes")
-            })
-            .expect("Image should be allocated"))
+        if let hash_map::Entry::Vacant(entry) = self.entries.entry(id) {
+            // A picture that cannot be read is remembered too: it is asked for
+            // in every frame
+            let _ = entry.insert(Entry::load(handle));
+        }
+
+        match &self.entries[&id] {
+            Ok(entry) => Ok(tiny_skia::PixmapRef::from_bytes(
+                bytemuck::cast_slice(&entry.pixels),
+                entry.width,
+                entry.height,
+            )
+            .expect("Build pixmap from image bytes")),
+            Err(error) => Err(error.clone()),
+        }
     }
 
     fn trim(&mut self) {
@@ -208,4 +194,31 @@ struct Entry {
     width: u32,
     height: u32,
     pixels: Vec<u32>,
+}
+
+impl Entry {
+    fn load(handle: &raster::Handle) -> Result<Self, raster::Error> {
+        let image = graphics::image::load(handle)?;
+
+        if image.width() == 0 || image.height() == 0 {
+            return Err(raster::Error::Empty);
+        }
+
+        let pixels = image
+            .pixels()
+            .map(|pixel| {
+                let [r, g, b, a] = pixel.0;
+
+                bytemuck::cast(
+                    tiny_skia::ColorU8::from_rgba(b, g, r, a).premultiply(),
+                )
+            })
+            .collect();
+
+        Ok(Self {
+            width: image.width(),
+            height: image.height(),
+            pixels,
+        })
+    }
 }

@@ -11,8 +11,10 @@ mod vector;
 
 use crate::Buffer;
 use crate::core::border;
+use crate::core::image::FilterMethod;
 use crate::core::{Rectangle, Size, Transformation};
 use crate::graphics::Shell;
+use crate::loss::Loss;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -210,6 +212,7 @@ impl Pipeline {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         shell: &Shell,
+        loss: &Loss,
     ) -> Cache {
         Cache::new(
             device,
@@ -217,6 +220,7 @@ impl Pipeline {
             self.backend,
             self.texture_layout.clone(),
             shell,
+            loss,
         )
     }
 }
@@ -225,8 +229,7 @@ impl Pipeline {
 pub struct State {
     layers: Vec<Layer>,
     prepare_layer: usize,
-    nearest_instances: Vec<Instance>,
-    linear_instances: Vec<Instance>,
+    instances: Vec<Instance>,
 }
 
 impl State {
@@ -256,8 +259,6 @@ impl State {
 
         let layer = &mut self.layers[self.prepare_layer];
 
-        let mut atlas: Option<Arc<wgpu::BindGroup>> = None;
-
         for image in images {
             match &image {
                 #[cfg(feature = "image")]
@@ -269,22 +270,6 @@ impl State {
                     if let Some((atlas_entry, bind_group)) = cache
                         .upload_raster(device, encoder, belt, &image.handle)
                     {
-                        match atlas.as_mut() {
-                            None => {
-                                atlas = Some(bind_group.clone());
-                            }
-                            Some(atlas) if atlas != bind_group => {
-                                layer.push(
-                                    atlas,
-                                    &self.nearest_instances,
-                                    &self.linear_instances,
-                                );
-
-                                *atlas = Arc::clone(bind_group);
-                            }
-                            _ => {}
-                        }
-
                         add_instances(
                             *bounds,
                             *clip_bounds,
@@ -293,14 +278,13 @@ impl State {
                             image.opacity,
                             image.snap,
                             atlas_entry,
-                            match image.filter_method {
-                                crate::core::image::FilterMethod::Nearest => {
-                                    &mut self.nearest_instances
-                                }
-                                crate::core::image::FilterMethod::Linear => {
-                                    &mut self.linear_instances
-                                }
-                            },
+                            &mut self.instances,
+                        );
+
+                        layer.push(
+                            bind_group,
+                            image.filter_method,
+                            self.instances.len(),
                         );
                     }
                 }
@@ -324,22 +308,6 @@ impl State {
                             scale,
                         )
                     {
-                        match atlas.as_mut() {
-                            None => {
-                                atlas = Some(bind_group.clone());
-                            }
-                            Some(atlas) if atlas != bind_group => {
-                                layer.push(
-                                    atlas,
-                                    &self.nearest_instances,
-                                    &self.linear_instances,
-                                );
-
-                                *atlas = bind_group.clone();
-                            }
-                            _ => {}
-                        }
-
                         add_instances(
                             *bounds,
                             *clip_bounds,
@@ -348,7 +316,13 @@ impl State {
                             svg.opacity,
                             true,
                             atlas_entry,
-                            &mut self.nearest_instances,
+                            &mut self.instances,
+                        );
+
+                        layer.push(
+                            bind_group,
+                            FilterMethod::Nearest,
+                            self.instances.len(),
                         );
                     }
                 }
@@ -357,23 +331,17 @@ impl State {
             }
         }
 
-        if let Some(atlas) = &atlas {
-            layer.push(atlas, &self.nearest_instances, &self.linear_instances);
-        }
-
         layer.prepare(
             device,
             encoder,
             belt,
             transformation,
             scale,
-            &self.nearest_instances,
-            &self.linear_instances,
+            &self.instances,
         );
 
         self.prepare_layer += 1;
-        self.nearest_instances.clear();
-        self.linear_instances.clear();
+        self.instances.clear();
     }
 
     pub fn render<'a>(
@@ -410,18 +378,20 @@ impl State {
 struct Layer {
     uniforms: wgpu::Buffer,
     instances: Buffer<Instance>,
-    nearest: Vec<Group>,
     nearest_layout: wgpu::BindGroup,
-    nearest_total: usize,
-    linear: Vec<Group>,
     linear_layout: wgpu::BindGroup,
-    linear_total: usize,
+    groups: Vec<Group>,
 }
 
+/// Pictures that go one after another, and are drawn by one call: they are in
+/// one atlas and are read in one way.
+///
+/// The groups keep the order of the pictures, so the later one is on top.
 #[derive(Debug)]
 struct Group {
     atlas: Arc<wgpu::BindGroup>,
-    instance_count: usize,
+    filter: FilterMethod,
+    end: usize,
 }
 
 impl Layer {
@@ -496,12 +466,9 @@ impl Layer {
         Self {
             uniforms,
             instances,
-            nearest: Vec::new(),
             nearest_layout,
-            nearest_total: 0,
-            linear: Vec::new(),
             linear_layout,
-            linear_total: 0,
+            groups: Vec::new(),
         }
     }
 
@@ -512,8 +479,7 @@ impl Layer {
         belt: &mut wgpu::util::StagingBelt,
         transformation: Transformation,
         scale_factor: f32,
-        nearest: &[Instance],
-        linear: &[Instance],
+        instances: &[Instance],
     ) {
         let uniforms = Uniforms {
             transform: transformation.into(),
@@ -532,86 +498,59 @@ impl Layer {
         )
         .copy_from_slice(bytes);
 
-        let _ = self
-            .instances
-            .resize(device, self.nearest_total + self.linear_total);
+        let _ = self.instances.resize(device, instances.len());
 
-        let mut offset = 0;
-
-        if !nearest.is_empty() {
-            offset += self.instances.write(device, encoder, belt, 0, nearest);
-        }
-
-        if !linear.is_empty() {
-            let _ = self.instances.write(device, encoder, belt, offset, linear);
+        if !instances.is_empty() {
+            let _ = self.instances.write(device, encoder, belt, 0, instances);
         }
     }
 
+    /// Notes that the instances up to the `end` are read from the `atlas` with
+    /// the `filter`.
     fn push(
         &mut self,
         atlas: &Arc<wgpu::BindGroup>,
-        nearest: &[Instance],
-        linear: &[Instance],
+        filter: FilterMethod,
+        end: usize,
     ) {
-        let new_nearest = nearest.len() - self.nearest_total;
-
-        if new_nearest > 0 {
-            self.nearest.push(Group {
+        match self.groups.last_mut() {
+            Some(last) if last.atlas == *atlas && last.filter == filter => {
+                last.end = end;
+            }
+            _ => self.groups.push(Group {
                 atlas: atlas.clone(),
-                instance_count: new_nearest,
-            });
-
-            self.nearest_total = nearest.len();
-        }
-
-        let new_linear = linear.len() - self.linear_total;
-
-        if new_linear > 0 {
-            self.linear.push(Group {
-                atlas: atlas.clone(),
-                instance_count: new_linear,
-            });
-
-            self.linear_total = linear.len();
+                filter,
+                end,
+            }),
         }
     }
 
     fn render<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
         render_pass.set_vertex_buffer(0, self.instances.slice(..));
 
-        let mut offset = 0;
+        let mut start = 0;
+        let mut current = None;
 
-        if !self.nearest.is_empty() {
-            render_pass.set_bind_group(0, &self.nearest_layout, &[]);
+        for group in &self.groups {
+            if current != Some(group.filter) {
+                let layout = match group.filter {
+                    FilterMethod::Nearest => &self.nearest_layout,
+                    FilterMethod::Linear => &self.linear_layout,
+                };
 
-            for group in &self.nearest {
-                render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
-                render_pass
-                    .draw(0..6, offset..offset + group.instance_count as u32);
-
-                offset += group.instance_count as u32;
+                render_pass.set_bind_group(0, layout, &[]);
+                current = Some(group.filter);
             }
-        }
 
-        if !self.linear.is_empty() {
-            render_pass.set_bind_group(0, &self.linear_layout, &[]);
+            render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
+            render_pass.draw(0..6, start..group.end as u32);
 
-            for group in &self.linear {
-                render_pass.set_bind_group(1, group.atlas.as_ref(), &[]);
-                render_pass
-                    .draw(0..6, offset..offset + group.instance_count as u32);
-
-                offset += group.instance_count as u32;
-            }
+            start = group.end as u32;
         }
     }
 
     fn clear(&mut self) {
-        self.nearest.clear();
-        self.nearest_total = 0;
-
-        self.linear.clear();
-        self.linear_total = 0;
+        self.groups.clear();
     }
 }
 

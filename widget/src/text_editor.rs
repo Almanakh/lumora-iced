@@ -44,6 +44,7 @@ use crate::core::text::highlighter::{self, Highlighter};
 use crate::core::text::{self, LineHeight, Text, Wrapping};
 use crate::core::theme;
 use crate::core::time::{Duration, Instant};
+use crate::core::touch;
 use crate::core::widget::operation;
 use crate::core::widget::{self, Widget};
 use crate::core::window;
@@ -1284,37 +1285,45 @@ impl<Message> Update<Message> {
         let binding = |binding| Some(Update::Binding(binding));
 
         match event {
-            Event::Mouse(event) => match event {
-                mouse::Event::ButtonPressed(mouse::Button::Left) => {
-                    if let Some(cursor_position) = cursor.position_in(bounds) {
-                        let cursor_position = cursor_position
-                            - Vector::new(padding.left, padding.top);
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerPressed { .. }) => {
+                if let Some(cursor_position) = cursor.position_in(bounds) {
+                    let cursor_position = cursor_position
+                        - Vector::new(padding.left, padding.top);
 
-                        let click = mouse::Click::new(
-                            cursor_position,
-                            mouse::Button::Left,
-                            state.last_click,
-                        );
+                    let click = mouse::Click::new(
+                        cursor_position,
+                        mouse::Button::Left,
+                        state.last_click,
+                    );
 
-                        Some(Update::Click(click))
-                    } else if state.focus.is_some() {
-                        binding(Binding::Unfocus)
-                    } else {
-                        None
-                    }
+                    Some(Update::Click(click))
+                } else if state.focus.is_some() {
+                    binding(Binding::Unfocus)
+                } else {
+                    None
                 }
-                mouse::Event::ButtonReleased(mouse::Button::Left) => {
-                    Some(Update::Release)
-                }
-                mouse::Event::CursorMoved { .. } => match state.drag_click {
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(
+                touch::Event::FingerLifted { .. }
+                | touch::Event::FingerLost { .. },
+            ) => Some(Update::Release),
+            Event::Mouse(mouse::Event::CursorMoved { .. })
+            | Event::Touch(touch::Event::FingerMoved { .. }) => {
+                match state.drag_click {
                     Some(mouse::click::Kind::Single) => {
-                        let cursor_position = cursor.position_in(bounds)?
+                        // The selection keeps growing outside of the bounds
+                        let cursor_position = cursor
+                            .position_from(bounds.position())?
                             - Vector::new(padding.left, padding.top);
 
                         Some(Update::Drag(cursor_position))
                     }
                     _ => None,
-                },
+                }
+            }
+            Event::Mouse(event) => match event {
                 mouse::Event::WheelScrolled { delta }
                     if cursor.is_over(bounds) =>
                 {

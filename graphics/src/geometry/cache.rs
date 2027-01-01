@@ -89,7 +89,11 @@ where
             }
             cache::State::Filled { current } => {
                 if current.bounds == bounds {
-                    return Cached::load(&current.geometry);
+                    let geometry = Cached::load(&current.geometry);
+
+                    if renderer.can_draw(&geometry) {
+                        return geometry;
+                    }
                 }
 
                 Some(current.geometry.clone())

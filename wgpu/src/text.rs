@@ -8,6 +8,7 @@ use crate::graphics::text::{Editor, Paragraph, font_system, to_color};
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
+use std::ops::Range;
 use std::sync::atomic::{self, AtomicU64};
 use std::sync::{self, Arc, RwLock};
 
@@ -165,11 +166,11 @@ impl Storage {
                     || upload.window != window
                 {
                     if !cache.text.is_empty() {
-                        let _ = prepare(
+                        upload.renderer.start();
+                        let _ = add(
                             device,
                             queue,
                             viewport,
-                            encoder,
                             &mut upload.renderer,
                             &mut group.atlas,
                             &mut upload.buffer_cache,
@@ -177,6 +178,7 @@ impl Storage {
                             bounds,
                             new_transformation,
                         );
+                        upload.renderer.upload(device, encoder);
                     }
 
                     // Only trim if glyphs have changed
@@ -203,11 +205,10 @@ impl Storage {
                 let mut buffer_cache = BufferCache::new();
 
                 if !cache.text.is_empty() {
-                    let _ = prepare(
+                    let _ = add(
                         device,
                         queue,
                         viewport,
-                        encoder,
                         &mut renderer,
                         &mut group.atlas,
                         &mut buffer_cache,
@@ -215,6 +216,7 @@ impl Storage {
                         bounds,
                         new_transformation,
                     );
+                    renderer.upload(device, encoder);
                 }
 
                 let _ = entry.insert(Upload {
@@ -324,10 +326,14 @@ impl Pipeline {
     }
 }
 
+/// The words of all the layers of a frame go to the graphics card at once, except
+/// those a canvas keeps from frame to frame. Every layer used to have its own buffer, and to send it on
+/// its own.
 #[derive(Default)]
 pub struct State {
-    renderers: Vec<cryoglyph::TextRenderer>,
-    prepare_layer: usize,
+    renderer: Option<cryoglyph::TextRenderer>,
+    /// The letters of every part of the text.
+    parts: Vec<Range<u32>>,
     cache: BufferCache,
     storage: Storage,
 }
@@ -356,21 +362,27 @@ impl State {
                     transformation,
                     text,
                 } => {
-                    if self.renderers.len() <= self.prepare_layer {
-                        self.renderers.push(cryoglyph::TextRenderer::new(
+                    let renderer = self.renderer.get_or_insert_with(|| {
+                        cryoglyph::TextRenderer::new(
                             &mut atlas,
                             device,
                             wgpu::MultisampleState::default(),
                             None,
-                        ));
+                        )
+                    });
+
+                    if self.parts.is_empty() {
+                        renderer.start();
                     }
 
-                    let renderer = &mut self.renderers[self.prepare_layer];
-                    let result = prepare(
+                    let start = renderer.added();
+                    // If the atlas cannot grow, then all bets are off.
+                    // Instead of panicking, we will just pray that the result
+                    // will be somewhat readable...
+                    let _ = add(
                         device,
                         queue,
                         &viewport.0,
-                        encoder,
                         renderer,
                         &mut atlas,
                         &mut self.cache,
@@ -379,16 +391,7 @@ impl State {
                         layer_transformation * *transformation,
                     );
 
-                    match result {
-                        Ok(()) => {
-                            self.prepare_layer += 1;
-                        }
-                        Err(cryoglyph::PrepareError::AtlasFull) => {
-                            // If the atlas cannot grow, then all bets are off.
-                            // Instead of panicking, we will just pray that the result
-                            // will be somewhat readable...
-                        }
-                    }
+                    self.parts.push(start..renderer.added());
                 }
                 Item::Cached {
                     transformation,
@@ -406,6 +409,21 @@ impl State {
                     );
                 }
             }
+        }
+    }
+
+    /// Sends the prepared words to the graphics card.
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if self.parts.is_empty() {
+            return;
+        }
+
+        if let Some(renderer) = &mut self.renderer {
+            renderer.upload(device, encoder);
         }
     }
 
@@ -431,11 +449,16 @@ impl State {
         for item in batch {
             match item {
                 Item::Group { .. } => {
-                    let renderer = &self.renderers[start + layer_count];
-
-                    renderer
-                        .render(&atlas, &viewport.0, render_pass)
-                        .expect("Render text");
+                    if let Some(renderer) = &self.renderer {
+                        renderer
+                            .render_range(
+                                &atlas,
+                                &viewport.0,
+                                render_pass,
+                                self.parts[start + layer_count].clone(),
+                            )
+                            .expect("Render text");
+                    }
 
                     layer_count += 1;
                 }
@@ -457,15 +480,14 @@ impl State {
         self.cache.trim();
         self.storage.trim();
 
-        self.prepare_layer = 0;
+        self.parts.clear();
     }
 }
 
-fn prepare(
+fn add(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     viewport: &cryoglyph::Viewport,
-    encoder: &mut wgpu::CommandEncoder,
     renderer: &mut cryoglyph::TextRenderer,
     atlas: &mut cryoglyph::TextAtlas,
     buffer_cache: &mut BufferCache,
@@ -656,10 +678,9 @@ fn prepare(
         },
     );
 
-    renderer.prepare(
+    renderer.add(
         device,
         queue,
-        encoder,
         font_system,
         atlas,
         viewport,

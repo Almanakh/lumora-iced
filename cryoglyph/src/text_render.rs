@@ -2,12 +2,12 @@ use crate::{
     ColorMode, FontSystem, GlyphDetails, GlyphToRender, GpuCacheStatus, PrepareError, RenderError,
     SwashCache, SwashContent, TextArea, TextAtlas, Viewport,
 };
-use std::{num::NonZeroU64, slice};
+use std::{num::NonZeroU64, ops::Range, slice};
 use wgpu::util::StagingBelt;
 use wgpu::{
-    Buffer, BufferDescriptor, BufferUsages, COPY_BUFFER_ALIGNMENT, CommandEncoder,
-    DepthStencilState, Device, Extent3d, MultisampleState, Origin3d, Queue, RenderPass,
-    RenderPipeline, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
+    Buffer, BufferDescriptor, BufferUsages, CommandEncoder, DepthStencilState, Device, Extent3d,
+    MultisampleState, Origin3d, Queue, RenderPass, RenderPipeline, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureAspect, COPY_BUFFER_ALIGNMENT,
 };
 
 /// A text renderer that uses cached glyphs to render text into an existing render pass.
@@ -59,11 +59,72 @@ impl TextRenderer {
         viewport: &Viewport,
         text_areas: impl IntoIterator<Item = TextArea<'a>>,
         cache: &mut SwashCache,
-        mut metadata_to_depth: impl FnMut(usize) -> f32,
+        metadata_to_depth: impl FnMut(usize) -> f32,
     ) -> Result<(), PrepareError> {
+        self.start();
+        self.add_with_depth(
+            device,
+            queue,
+            font_system,
+            atlas,
+            viewport,
+            text_areas,
+            cache,
+            metadata_to_depth,
+        )?;
+        self.upload(device, encoder);
+
+        Ok(())
+    }
+
+    /// Forgets the glyphs of the last frame. [`add`](Self::add) adds the text of
+    /// this one part by part, and [`upload`](Self::upload) sends all of it to the graphics card at once.
+    pub fn start(&mut self) {
         self.staging_belt.recall();
         self.glyph_vertices.clear();
+        self.glyphs_to_render = 0;
+    }
 
+    /// Adds text areas to those already added.
+    pub fn add<'a>(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        font_system: &mut FontSystem,
+        atlas: &mut TextAtlas,
+        viewport: &Viewport,
+        text_areas: impl IntoIterator<Item = TextArea<'a>>,
+        cache: &mut SwashCache,
+    ) -> Result<(), PrepareError> {
+        self.add_with_depth(
+            device,
+            queue,
+            font_system,
+            atlas,
+            viewport,
+            text_areas,
+            cache,
+            zero_depth,
+        )
+    }
+
+    /// How many glyphs were added so far. Two of these are the range of a part,
+    /// for [`render_range`](Self::render_range).
+    pub fn added(&self) -> u32 {
+        self.glyph_vertices.len() as u32
+    }
+
+    fn add_with_depth<'a>(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        font_system: &mut FontSystem,
+        atlas: &mut TextAtlas,
+        viewport: &Viewport,
+        text_areas: impl IntoIterator<Item = TextArea<'a>>,
+        cache: &mut SwashCache,
+        mut metadata_to_depth: impl FnMut(usize) -> f32,
+    ) -> Result<(), PrepareError> {
         let resolution = viewport.resolution();
 
         for text_area in text_areas {
@@ -130,13 +191,7 @@ impl TextRenderer {
                                 match inner.try_allocate(width, height) {
                                     Some(a) => break a,
                                     None => {
-                                        if !atlas.grow(
-                                            device,
-                                            queue,
-                                            font_system,
-                                            cache,
-                                            content_type,
-                                        ) {
+                                        if !atlas.grow(device, queue, content_type) {
                                             return Err(PrepareError::AtlasFull);
                                         }
 
@@ -273,11 +328,16 @@ impl TextRenderer {
             }
         }
 
-        self.glyphs_to_render = self.glyph_vertices.len() as u32;
+        Ok(())
+    }
+
+    /// Sends the added glyphs to the graphics card.
+    pub fn upload(&mut self, device: &Device, encoder: &mut CommandEncoder) {
+        self.glyphs_to_render = self.added();
 
         let will_render = !self.glyph_vertices.is_empty();
         if !will_render {
-            return Ok(());
+            return;
         }
 
         let vertices = self.glyph_vertices.as_slice();
@@ -316,8 +376,6 @@ impl TextRenderer {
         }
 
         self.staging_belt.finish();
-
-        Ok(())
     }
 
     pub fn prepare<'a>(
@@ -351,7 +409,18 @@ impl TextRenderer {
         viewport: &Viewport,
         pass: &mut RenderPass<'_>,
     ) -> Result<(), RenderError> {
-        if self.glyphs_to_render == 0 {
+        self.render_range(atlas, viewport, pass, 0..self.glyphs_to_render)
+    }
+
+    /// Renders a part of the uploaded glyphs.
+    pub fn render_range(
+        &self,
+        atlas: &TextAtlas,
+        viewport: &Viewport,
+        pass: &mut RenderPass<'_>,
+        glyphs: Range<u32>,
+    ) -> Result<(), RenderError> {
+        if glyphs.is_empty() {
             return Ok(());
         }
 
@@ -359,7 +428,7 @@ impl TextRenderer {
         pass.set_bind_group(0, &atlas.bind_group, &[]);
         pass.set_bind_group(1, &viewport.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.draw(0..4, 0..self.glyphs_to_render);
+        pass.draw(0..4, glyphs);
 
         Ok(())
     }

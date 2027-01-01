@@ -2,6 +2,7 @@
 use crate::core::image;
 use crate::core::renderer;
 use crate::core::svg;
+use crate::core::time::Duration;
 use crate::core::{
     self, Background, Color, Font, Image, Pixels, Point, Rectangle, Size, Svg,
     Transformation,
@@ -389,6 +390,28 @@ where
         delegate!(self, compositor, compositor.information())
     }
 
+    fn is_screen_ready(
+        &mut self,
+        renderer: &mut Self::Renderer,
+        surface: &Self::Surface,
+        refresh: impl FnOnce() -> Option<Duration>,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        match (self, renderer, surface) {
+            (
+                Self::Primary(compositor),
+                Renderer::Primary(renderer),
+                Surface::Primary(surface),
+            ) => compositor.is_screen_ready(renderer, surface, refresh, wake),
+            (
+                Self::Secondary(compositor),
+                Renderer::Secondary(renderer),
+                Surface::Secondary(surface),
+            ) => compositor.is_screen_ready(renderer, surface, refresh, wake),
+            _ => unreachable!(),
+        }
+    }
+
     fn present(
         &mut self,
         renderer: &mut Self::Renderer,
@@ -439,6 +462,10 @@ where
             }
             _ => unreachable!(),
         }
+    }
+
+    fn is_lost(&self) -> bool {
+        delegate!(self, compositor, compositor.is_lost())
     }
 }
 
@@ -500,7 +527,20 @@ mod geometry {
                 (Self::Secondary(renderer), Geometry::Secondary(geometry)) => {
                     renderer.draw_geometry(geometry);
                 }
-                _ => unreachable!(),
+                // Kept by the program itself since the card was lost
+                _ => log::warn!("A geometry of another renderer is not drawn"),
+            }
+        }
+
+        fn can_draw(&self, geometry: &Self::Geometry) -> bool {
+            match (self, geometry) {
+                (Self::Primary(renderer), Geometry::Primary(geometry)) => {
+                    renderer.can_draw(geometry)
+                }
+                (Self::Secondary(renderer), Geometry::Secondary(geometry)) => {
+                    renderer.can_draw(geometry)
+                }
+                _ => false,
             }
         }
     }
@@ -535,17 +575,17 @@ mod geometry {
                     Self::Primary(geometry),
                     Some(Geometry::Primary(previous)),
                 ) => Geometry::Primary(geometry.cache(group, Some(previous))),
-                (Self::Primary(geometry), None) => {
+                // What another kind of renderer has made is of no use
+                (Self::Primary(geometry), _) => {
                     Geometry::Primary(geometry.cache(group, None))
                 }
                 (
                     Self::Secondary(geometry),
                     Some(Geometry::Secondary(previous)),
                 ) => Geometry::Secondary(geometry.cache(group, Some(previous))),
-                (Self::Secondary(geometry), None) => {
+                (Self::Secondary(geometry), _) => {
                     Geometry::Secondary(geometry.cache(group, None))
                 }
-                _ => unreachable!(),
             }
         }
     }

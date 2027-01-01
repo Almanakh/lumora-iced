@@ -1,6 +1,7 @@
 //! A compositor is responsible for initializing a renderer and managing window
 //! surfaces.
 use crate::core::Color;
+use crate::core::time::Duration;
 use crate::futures::{MaybeSend, MaybeSync};
 use crate::{Error, Settings, Shell, Viewport};
 
@@ -73,6 +74,27 @@ pub trait Compositor: Sized {
             .load_font(font);
     }
 
+    /// Returns whether it is time to build the next frame of the given
+    /// [`Surface`].
+    ///
+    /// If it is not, because the screen has not taken the last one yet, `wake` is called from another
+    /// thread when it is time to ask again. A frame that is built only then shows the newest state of
+    /// its window. A frame that takes long is better built ahead, so it is time at once then; `refresh`
+    /// tells how long the screen shows a frame, if that is known.
+    ///
+    /// Asking is up to the caller: [`present`](Self::present) waits for the screen if nobody has.
+    ///
+    /// [`Surface`]: Self::Surface
+    fn is_screen_ready(
+        &mut self,
+        _renderer: &mut Self::Renderer,
+        _surface: &Self::Surface,
+        _refresh: impl FnOnce() -> Option<Duration>,
+        _wake: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        true
+    }
+
     /// Presents the [`Renderer`] primitives to the next frame of the given [`Surface`].
     ///
     /// [`Renderer`]: Self::Renderer
@@ -96,6 +118,16 @@ pub trait Compositor: Sized {
         viewport: &Viewport,
         background_color: Color,
     ) -> Vec<u8>;
+
+    /// Returns whether the graphics card behind the [`Compositor`] is gone:
+    /// its driver was updated, or it has crashed.
+    ///
+    /// Nothing can be drawn anymore then. The [`Compositor`] must be dropped,
+    /// together with every renderer and surface it has made, and another one
+    /// created: a system may give no new device while the lost one is held.
+    fn is_lost(&self) -> bool {
+        false
+    }
 }
 
 /// A window that can be used in a [`Compositor`].

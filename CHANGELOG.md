@@ -6,6 +6,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Everything from `[0.14.0]` down is the change log of iced. Above it is that of lumora-iced, a fork of it.
 
+## lumora-iced 0.14.1 - 2027-01-01
+What has a number is taken from the version iced's authors are working on: it is the number of their commit. The rest is ours.
+
+### Added
+- `ee455ef9` `wgpu`: plates with a gradient throw a shadow, as plain ones do.
+- `c2e7ddfe` `text_editor` hears touches.
+- `bb22add1` A new scale factor of the program is told as `window::Event::Resized`.
+- `e22dcf7f` `wgpu`: windows wider than 8192 pixels, if the card can do it.
+- `UserInterface::update_each` updates the widgets with events and the place the mouse had at each of them.
+- `Compositor::is_lost` and `geometry::Renderer::can_draw`, both with an answer of their own: a renderer of yours needs no change.
+- `Compositor::is_screen_ready`, asked before a frame is built, with an answer of its own too.
+- `wgpu`: the backend `wgpu-software` is a card that is drawn by the processor; `Renderer::is_software` tells whether there is no other.
+- `wgpu`: `Renderer::card` is the card that draws, with its name and its number in the program. A card that was lost and has come back has another number, so a program can tell its user.
+
+### Changed
+- `6d5eb869` Of the layers that can be drawn as one, the lowest is no longer left on its own.
+- `854514ce` A scroll bar with a place of its own takes no layer.
+- `wgpu`: pictures of one layer are drawn in the order they were given. The ones with the filter `Nearest` used to be below all the others, and now that more layers become one a later picture could end up under an earlier one.
+- `ba94c520` `wgpu`: plates without a border or a shadow are cheaper to draw.
+- `168cdb7f` A window without events is not gone through when another one has them.
+- `wgpu`: when the place for letters grows, those that are there are copied and not drawn anew.
+- `wgpu`: a layer begins with little memory of the card and takes more when it needs it. A window of many layers held tens of megabytes it did not use.
+- `wgpu`: with DirectX 12 a frame is built when the screen can take it, not before that. What follows the mouse is one frame closer to it, and the thread of the window does not wait. Frames that take more than half of the time there is are built ahead, as they were.
+- Plates that other plates hide are not painted, and of a plate hidden in part only the rest is. The pixels are the same.
+- `wgpu`: the plates and the words of all the layers are written to the card at once. Every layer used to have buffers of its own.
+- `tiny-skia`: letters are about seven times cheaper to draw, and the lines of a long text that are out of view are not drawn. The pixels are the same.
+- `tiny-skia`: shadows are counted pixel by pixel only at the corners, and are four to seven times cheaper. The pixels are the same.
+
+### Fixed
+- `8e05eade` A frame the card did not give in time drew all the windows again and wrote an error; a surface that keeps failing is made anew, once a second at the most.
+- `8d1955dc` A view that became outdated while it was drawn was shown as it was until the next event.
+- `9ef40201` The selection of a `text_editor` stopped growing at its edge.
+- `616959d7` `text_input::Value::next_end_of_word` crashed past the end.
+- `6c9b87d3` The format of an image file is found by what is in it, not by its name.
+- `f1fc77df` `wgpu`: the ground of a transparent window was too bright.
+- `wgpu`: a plate with a shadow whose blur is not whole stood half a pixel aside, its edges pale, and at its round corners the shadow took a part of its colour.
+- What draws itself by the place of the mouse lit up under it while a scroll bar was dragged.
+- `wgpu`: when the graphics card was lost (its driver was updated or has crashed) the program crashed. The windows now go on with the same card once it is back, and if it is not back in three seconds, with another one or without any. Try it: `cargo run --example lost_card --features canvas,image,advanced`.
+- On Windows a press or a turn of the wheel was lost when the window had just come back from the taskbar and the mouse had not moved since.
+- A press was given to what is under the mouse by the time the window has heard of it, not to what was pressed.
+- A frame asked for at some moment was put off when another widget asked for a later one, and forgotten when one asked for the next.
+- `tiny-skia`: a picture that cannot be read crashed the program when it was drawn again.
+- `tiny-skia`: an enlarged picture stood out of its place, by up to one of its own pixels.
+- `tiny-skia`: a border thicker than its corner was drawn in the wrong size and place at any scale factor but 1.
+
 ## lumora-iced 0.14.0 - 2026-12-31
 Built on commit `df71aa93` of the branch 0.14 of iced.
 

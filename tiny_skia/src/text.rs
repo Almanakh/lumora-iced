@@ -43,6 +43,7 @@ impl Pipeline {
         color: Color,
         pixels: &mut tiny_skia::PixmapMut<'_>,
         clip_mask: Option<&tiny_skia::Mask>,
+        seen: Rectangle,
         transformation: Transformation,
     ) {
         let Some(paragraph) = paragraph.upgrade() else {
@@ -59,6 +60,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            seen,
             transformation,
         );
     }
@@ -70,6 +72,7 @@ impl Pipeline {
         color: Color,
         pixels: &mut tiny_skia::PixmapMut<'_>,
         clip_mask: Option<&tiny_skia::Mask>,
+        seen: Rectangle,
         transformation: Transformation,
     ) {
         let Some(editor) = editor.upgrade() else {
@@ -86,6 +89,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            seen,
             transformation,
         );
     }
@@ -103,6 +107,7 @@ impl Pipeline {
         shaping: Shaping,
         pixels: &mut tiny_skia::PixmapMut<'_>,
         clip_mask: Option<&tiny_skia::Mask>,
+        seen: Rectangle,
         transformation: Transformation,
     ) {
         let line_height = f32::from(line_height);
@@ -147,6 +152,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            seen,
             transformation,
         );
     }
@@ -158,6 +164,7 @@ impl Pipeline {
         color: Color,
         pixels: &mut tiny_skia::PixmapMut<'_>,
         clip_mask: Option<&tiny_skia::Mask>,
+        seen: Rectangle,
         transformation: Transformation,
     ) {
         let mut font_system = font_system().write().expect("Write font system");
@@ -170,6 +177,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            seen,
             transformation,
         );
     }
@@ -180,6 +188,8 @@ impl Pipeline {
     }
 }
 
+/// Draws the letters of `buffer`. `seen` is the part of the screen where they
+/// may show, in pixels: the rest is cut by `clip_mask`.
 fn draw(
     font_system: &mut cosmic_text::FontSystem,
     glyph_cache: &mut GlyphCache,
@@ -188,18 +198,32 @@ fn draw(
     color: Color,
     pixels: &mut tiny_skia::PixmapMut<'_>,
     clip_mask: Option<&tiny_skia::Mask>,
+    seen: Rectangle,
     transformation: Transformation,
 ) {
     let position = position * transformation;
+    let scale_factor = transformation.scale_factor();
+
+    // How far a letter may lean out of its line
+    let reach = 2.0 * buffer.metrics().font_size * scale_factor;
 
     let mut swash = cosmic_text::SwashCache::new();
 
     for run in buffer.layout_runs() {
+        let top = position.y + run.line_top * scale_factor;
+        let bottom = top + run.line_height * scale_factor;
+
+        if bottom + reach < seen.y {
+            continue;
+        }
+
+        if top - reach > seen.y + seen.height {
+            break;
+        }
+
         for glyph in run.glyphs {
-            let physical_glyph = glyph.physical(
-                (position.x, position.y),
-                transformation.scale_factor(),
-            );
+            let physical_glyph =
+                glyph.physical((position.x, position.y), scale_factor);
 
             if let Some((buffer, placement)) = glyph_cache.allocate(
                 physical_glyph.cache_key,
@@ -220,19 +244,103 @@ fn draw(
                         .map(|c| c.a() as f32 / 255.0)
                         .unwrap_or(1.0);
 
-                pixels.draw_pixmap(
+                lay(
+                    pixels,
+                    pixmap,
                     physical_glyph.x + placement.left,
                     physical_glyph.y - placement.top
-                        + (run.line_y * transformation.scale_factor()).round()
-                            as i32,
-                    pixmap,
-                    &tiny_skia::PixmapPaint {
-                        opacity,
-                        ..tiny_skia::PixmapPaint::default()
-                    },
-                    tiny_skia::Transform::identity(),
+                        + (run.line_y * scale_factor).round() as i32,
+                    opacity,
                     clip_mask,
                 );
+            }
+        }
+    }
+}
+
+/// Lays the picture of a letter over `pixels`.
+///
+/// It is `PixmapMut::draw_pixmap` for this one case, to the last bit: the same
+/// sums in the same order. That one builds a chain of steps for every picture
+/// and samples it as if it was turned, and a letter is small.
+fn lay(
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    letter: tiny_skia::PixmapRef<'_>,
+    x: i32,
+    y: i32,
+    opacity: f32,
+    clip_mask: Option<&tiny_skia::Mask>,
+) {
+    const PIXEL: usize = 4;
+    const UNIT: f32 = 1.0 / 255.0;
+
+    // From where to where the letter is on the screen, along one side
+    let visible = |at: i32, length: u32, limit: u32| {
+        let start = i64::from(at).clamp(0, i64::from(limit));
+        let end =
+            (i64::from(at) + i64::from(length)).clamp(0, i64::from(limit));
+
+        (start < end).then_some((
+            start as usize..end as usize,
+            (start - i64::from(at)) as usize,
+        ))
+    };
+
+    let width = pixels.width() as usize;
+
+    let (Some((columns, skipped_columns)), Some((rows, skipped_rows))) = (
+        visible(x, letter.width(), pixels.width()),
+        visible(y, letter.height(), pixels.height()),
+    ) else {
+        return;
+    };
+
+    // Same as the clamp of `tiny_skia::Pattern`
+    let opacity = opacity.clamp(0.0, 1.0);
+    let pixels = pixels.data_mut();
+
+    for (row, letter_row) in rows.zip(skipped_rows..) {
+        let ground = &mut pixels[(row * width + columns.start) * PIXEL..]
+            [..columns.len() * PIXEL];
+        let ink = &letter.data()[(letter_row * letter.width() as usize
+            + skipped_columns)
+            * PIXEL..][..columns.len() * PIXEL];
+        let cover = clip_mask.map(|mask| {
+            &mask.data()[row * mask.width() as usize + columns.start..]
+                [..columns.len()]
+        });
+
+        let pairs = ground
+            .chunks_exact_mut(PIXEL)
+            .zip(ink.chunks_exact(PIXEL))
+            .enumerate();
+
+        for (column, (ground, ink)) in pairs {
+            let cover = cover.map_or(u8::MAX, |cover| cover[column]);
+
+            if ink[3] == 0 || cover == 0 {
+                continue;
+            }
+
+            if opacity == 1.0 && cover == u8::MAX {
+                // In whole numbers it is the same: a sum of 255ths is never
+                // halfway between two of them
+                let rest = u32::from(u8::MAX - ink[3]);
+
+                for (ground, ink) in ground.iter_mut().zip(ink) {
+                    let under = (u32::from(*ground) * rest + 127) / 255;
+                    *ground = (u32::from(*ink) + under).min(255) as u8;
+                }
+            } else {
+                let cover = f32::from(cover) / 255.0;
+                let shade = |ink: u8| f32::from(ink) * UNIT * opacity * cover;
+                let rest = 1.0 - shade(ink[3]);
+
+                for (ground, ink) in ground.iter_mut().zip(ink) {
+                    let sum = f32::from(*ground) * UNIT * rest + shade(*ink);
+                    *ground =
+                        (sum.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
+                }
             }
         }
     }
@@ -279,10 +387,8 @@ impl GlyphCache {
             let glyph_size = image.placement.width as usize
                 * image.placement.height as usize;
 
-            if glyph_size == 0 {
-                return None;
-            }
-
+            // A space has no picture, and that is remembered as well: to look
+            // for it again takes as long as to draw a letter
             let mut buffer = vec![0u32; glyph_size];
 
             match image.content {
@@ -343,9 +449,12 @@ impl GlyphCache {
 
         let _ = self.recently_used.insert(key);
 
-        self.entries.get(&key).map(|(buffer, placement)| {
-            (bytemuck::cast_slice(buffer.as_slice()), *placement)
-        })
+        self.entries
+            .get(&key)
+            .filter(|(buffer, _)| !buffer.is_empty())
+            .map(|(buffer, placement)| {
+                (bytemuck::cast_slice(buffer.as_slice()), *placement)
+            })
     }
 
     pub fn trim(&mut self) {
@@ -425,4 +534,122 @@ fn correcting_table(r: u8, g: u8, b: u8) -> [u8; 256] {
         *out = (255.0 * corrected.clamp(0.0, 1.0)).round() as u8;
     }
     table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Numbers that look random and are the same every time.
+    struct Dice(u32);
+
+    impl Dice {
+        fn roll(&mut self) -> u8 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            (self.0 >> 11) as u8
+        }
+
+        fn picture(&mut self, width: u32, height: u32) -> tiny_skia::Pixmap {
+            let pixels = (0..width * height)
+                .flat_map(|_| {
+                    // Fully seen and not seen at all are the most frequent
+                    let alpha = match self.roll() % 4 {
+                        0 => 0,
+                        1 => 255,
+                        _ => self.roll(),
+                    };
+                    let color = tiny_skia::ColorU8::from_rgba(
+                        self.roll(),
+                        self.roll(),
+                        self.roll(),
+                        alpha,
+                    )
+                    .premultiply();
+
+                    [color.red(), color.green(), color.blue(), color.alpha()]
+                })
+                .collect();
+
+            tiny_skia::Pixmap::from_vec(
+                pixels,
+                tiny_skia::IntSize::from_wh(width, height).unwrap(),
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_letter_is_laid_as_tiny_skia_lays_a_picture() {
+        let mut dice = Dice(2_161);
+        let ground = dice.picture(97, 61);
+        let letter = dice.picture(31, 23);
+
+        let mut mask = tiny_skia::Mask::new(97, 61).unwrap();
+        for cover in mask.data_mut() {
+            *cover = match dice.roll() % 3 {
+                0 => 0,
+                1 => 255,
+                _ => dice.roll(),
+            };
+        }
+
+        for clip_mask in [None, Some(&mask)] {
+            for opacity in [1.0, 0.999, 0.5, 0.31, 0.004, 0.0] {
+                // In the middle, over every edge, and out of the picture
+                for (x, y) in
+                    [(20, 15), (-9, -7), (80, 50), (-9, 50), (97, 3), (5, -40)]
+                {
+                    let mut expected = ground.clone();
+                    expected.draw_pixmap(
+                        x,
+                        y,
+                        letter.as_ref(),
+                        &tiny_skia::PixmapPaint {
+                            opacity,
+                            ..tiny_skia::PixmapPaint::default()
+                        },
+                        tiny_skia::Transform::identity(),
+                        clip_mask,
+                    );
+
+                    let mut laid = ground.clone();
+                    lay(
+                        &mut laid.as_mut(),
+                        letter.as_ref(),
+                        x,
+                        y,
+                        opacity,
+                        clip_mask,
+                    );
+
+                    // A picture that begins before the screen is drawn one
+                    // pixel too wide by tiny-skia: that is not taken over
+                    let is_letter = |n: usize| {
+                        let (column, row) = (n as i32 % 97, n as i32 / 97);
+
+                        (x..x + 31).contains(&column)
+                            && (y..y + 23).contains(&row)
+                    };
+
+                    let is_same = laid
+                        .pixels()
+                        .iter()
+                        .zip(expected.pixels())
+                        .zip(ground.pixels())
+                        .enumerate()
+                        .all(|(n, ((laid, expected), ground))| {
+                            laid == if is_letter(n) { expected } else { ground }
+                        });
+
+                    assert!(
+                        is_same,
+                        "at {x}, {y} with opacity {opacity}, mask: {}",
+                        clip_mask.is_some()
+                    );
+                }
+            }
+        }
+    }
 }

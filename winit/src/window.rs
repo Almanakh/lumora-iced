@@ -1,3 +1,4 @@
+mod place;
 mod state;
 
 use state::State;
@@ -77,6 +78,7 @@ where
                 exit_on_close_request,
                 surface,
                 surface_version,
+                last_surface_recreate: None,
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
@@ -88,6 +90,78 @@ where
         self.entries
             .get_mut(&id)
             .expect("Get window that was just inserted")
+    }
+
+    /// Gives all the windows another compositor: a surface and a renderer of
+    /// it. The rest of a window stays as it is.
+    ///
+    /// The `old` one is gone, with all it has made, before the new one is
+    /// asked for: `DirectX` 12 has one device for a card, and gives no other
+    /// while anything of the first is alive.
+    pub fn change_compositor<E>(
+        &mut self,
+        old: C,
+        create: impl FnOnce() -> Result<C, E>,
+    ) -> Result<C, E> {
+        let windows: Vec<_> = std::mem::take(&mut self.entries)
+            .into_iter()
+            .map(|(id, window)| {
+                let Window {
+                    raw,
+                    state,
+                    exit_on_close_request,
+                    mouse_interaction,
+                    surface,
+                    surface_version,
+                    last_surface_recreate: _,
+                    renderer,
+                    redraw_at,
+                    preedit,
+                    ime_state,
+                } = window;
+
+                drop(surface);
+                drop(renderer);
+
+                move |compositor: &mut C| {
+                    let size = state.physical_size();
+                    let surface = compositor.create_surface(
+                        raw.clone(),
+                        size.width,
+                        size.height,
+                    );
+
+                    raw.request_redraw();
+
+                    let window = Window {
+                        raw,
+                        surface,
+                        // The size may have changed since the last frame, and
+                        // the layout waits to be told
+                        surface_version,
+                        last_surface_recreate: None,
+                        renderer: compositor.create_renderer(),
+                        state,
+                        exit_on_close_request,
+                        mouse_interaction,
+                        redraw_at,
+                        preedit,
+                        ime_state,
+                    };
+
+                    (id, window)
+                }
+            })
+            .collect();
+
+        drop(old);
+
+        let mut compositor = create()?;
+
+        self.entries
+            .extend(windows.into_iter().map(|window| window(&mut compositor)));
+
+        Ok(compositor)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -169,6 +243,7 @@ where
     pub mouse_interaction: mouse::Interaction,
     pub surface: C::Surface,
     pub surface_version: u64,
+    pub last_surface_recreate: Option<Instant>,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
     preedit: Option<Preedit<P::Renderer>>,
@@ -181,6 +256,20 @@ where
     C: Compositor<Renderer = P::Renderer>,
     P::Theme: theme::Base,
 {
+    /// Makes the surface anew: something has gone wrong with it.
+    pub fn recreate_surface(&mut self, compositor: &mut C) {
+        // The old one goes first: Windows has one chain of frames for a window
+        self.surface = compositor.create_surface(self.raw.clone(), 0, 0);
+
+        let size = self.state.physical_size();
+
+        compositor.configure_surface(
+            &mut self.surface,
+            size.width,
+            size.height,
+        );
+    }
+
     pub fn position(&self) -> Option<Point> {
         self.raw
             .outer_position()
@@ -198,12 +287,14 @@ where
 
     pub fn request_redraw(&mut self, redraw_request: RedrawRequest) {
         match redraw_request {
+            // A moment asked for earlier stays in both cases: whoever asked for
+            // it is not the one who asks now, and would never be drawn
             RedrawRequest::NextFrame => {
                 self.raw.request_redraw();
-                self.redraw_at = None;
             }
             RedrawRequest::At(at) => {
-                self.redraw_at = Some(at);
+                self.redraw_at =
+                    Some(self.redraw_at.map_or(at, |sooner| sooner.min(at)));
             }
             RedrawRequest::Wait => {}
         }

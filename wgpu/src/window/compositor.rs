@@ -1,11 +1,17 @@
 //! Connect a window with a renderer.
 use crate::core::Color;
+use crate::core::time::Duration;
 use crate::graphics::color;
 use crate::graphics::compositor;
 use crate::graphics::error;
 use crate::graphics::{self, Shell, Viewport};
+use crate::loss::Loss;
 use crate::settings::{self, Settings};
+use crate::window::screen;
 use crate::{Engine, Renderer};
+
+use std::mem::ManuallyDrop;
+use std::ptr;
 
 /// A window graphics backend for iced powered by `wgpu`.
 pub struct Compositor {
@@ -43,6 +49,9 @@ impl From<Error> for graphics::Error {
     }
 }
 
+/// The name of a backend: `wgpu` on a card that is drawn by the processor.
+const SOFTWARE: &str = "wgpu-software";
+
 impl Compositor {
     /// Requests a new [`Compositor`] with the given [`Settings`].
     ///
@@ -52,6 +61,15 @@ impl Compositor {
         compatible_window: Option<W>,
         shell: Shell,
     ) -> Result<Self, Error> {
+        Self::find(settings, compatible_window, shell, false).await
+    }
+
+    async fn find<W: compositor::Window>(
+        settings: Settings,
+        compatible_window: Option<W>,
+        shell: Shell,
+        is_software: bool,
+    ) -> Result<Self, Error> {
         let instance = wgpu::util::new_instance_with_webgpu_detection(
             &wgpu::InstanceDescriptor {
                 backends: settings.backends,
@@ -60,7 +78,7 @@ impl Compositor {
                 } else {
                     wgpu::InstanceFlags::empty()
                 },
-                // Lumora: the wait for a frame is ours, see `frame_is_due`.
+                // Lumora: the wait for a frame is ours, see `screen`.
                 backend_options: wgpu::BackendOptions {
                     dx12: wgpu::Dx12BackendOptions {
                         latency_waitable_object:
@@ -94,7 +112,7 @@ impl Compositor {
             power_preference: wgpu::PowerPreference::from_env()
                 .unwrap_or(wgpu::PowerPreference::HighPerformance),
             compatible_surface: compatible_surface.as_ref(),
-            force_fallback_adapter: false,
+            force_fallback_adapter: is_software,
         };
 
         let adapter =
@@ -133,14 +151,15 @@ impl Compositor {
 
                 log::info!("Available alpha modes: {alpha_modes:#?}");
 
+                // All that is drawn is premultiplied, the clear color too
                 let preferred_alpha = if alpha_modes
-                    .contains(&wgpu::CompositeAlphaMode::PostMultiplied)
-                {
-                    wgpu::CompositeAlphaMode::PostMultiplied
-                } else if alpha_modes
                     .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
                 {
                     wgpu::CompositeAlphaMode::PreMultiplied
+                } else if alpha_modes
+                    .contains(&wgpu::CompositeAlphaMode::PostMultiplied)
+                {
+                    wgpu::CompositeAlphaMode::PostMultiplied
                 } else {
                     wgpu::CompositeAlphaMode::Auto
                 };
@@ -158,8 +177,11 @@ impl Compositor {
             .using_resolution(adapter.limits())];
 
         #[cfg(not(target_arch = "wasm32"))]
-        let limits =
-            [wgpu::Limits::default(), wgpu::Limits::downlevel_defaults()];
+        let limits = [
+            wgpu::Limits::default().using_resolution(adapter.limits()),
+            wgpu::Limits::downlevel_defaults()
+                .using_resolution(adapter.limits()),
+        ];
 
         let limits = limits.into_iter().map(|limits| wgpu::Limits {
             max_bind_groups: 2,
@@ -186,14 +208,25 @@ impl Compositor {
 
             match result {
                 Ok((device, queue)) => {
-                    let engine = Engine::new(
-                        &adapter,
-                        device,
-                        queue,
-                        format,
-                        settings.antialiasing,
-                        shell,
-                    );
+                    let loss = Loss::watch(&device, shell.clone());
+
+                    let engine = loss.guard(&device.clone(), || {
+                        Engine::new(
+                            &adapter,
+                            device,
+                            queue,
+                            format,
+                            settings.antialiasing,
+                            shell,
+                        )
+                    });
+
+                    let Some(mut engine) = engine else {
+                        // Lost before it was of any use
+                        return Err(Error::RequestDeviceFailed(errors));
+                    };
+
+                    engine.loss = loss;
 
                     return Ok(Compositor {
                         instance,
@@ -223,58 +256,6 @@ pub async fn new<W: compositor::Window>(
     Compositor::request(settings, Some(compatible_window), shell).await
 }
 
-/// Waits until Windows has shown the previous frame, for 50 ms at most.
-///
-/// wgpu waits for a whole second, and in the thread of the window. While a window travels over the
-/// screen Windows may take no frames of the others, or of that very window, and the program stood
-/// for a second at every frame. Now such a frame is left out and asked for again (`Timeout`), and
-/// the messages in between are answered. It is not drawn all the same: frames nobody has taken
-/// pile up, and the picture then lags behind once the window is let go.
-///
-/// After a second of this the frame does go out, as in wgpu: a signal lost for good must not stop
-/// the picture for good.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn frame_is_due(surface: &wgpu::Surface<'static>) -> bool {
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    /// Longer than a frame of a 24 Hz screen.
-    const LIMIT_MS: u32 = 50;
-    const MOST_LEFT_OUT: u32 = 20;
-    const WAIT_TIMEOUT: u32 = 258;
-    static LEFT_OUT: AtomicU32 = AtomicU32::new(0);
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
-    }
-
-    // SAFETY: the swap chain is only asked for its handle, nothing of it is destroyed.
-    let Some(handle) = (unsafe {
-        surface
-            .as_hal::<wgpu::hal::api::Dx12>()
-            .and_then(|surface| surface.waitable_handle())
-    }) else {
-        // Not DirectX 12: the backend waits by itself.
-        return true;
-    };
-    // SAFETY: the handle lives as long as the swap chain, and that changes only in this thread.
-    let waited = unsafe { WaitForSingleObject(handle.0, LIMIT_MS) };
-    if waited == WAIT_TIMEOUT
-        && LEFT_OUT.fetch_add(1, Ordering::Relaxed) < MOST_LEFT_OUT
-    {
-        return false;
-    }
-    LEFT_OUT.store(0, Ordering::Relaxed);
-    true
-}
-
-#[cfg(not(windows))]
-fn frame_is_due(_surface: &wgpu::Surface<'static>) -> bool {
-    true
-}
-
 /// Presents the given primitives with the given [`Compositor`].
 pub fn present(
     renderer: &mut Renderer,
@@ -283,13 +264,62 @@ pub fn present(
     background_color: Color,
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
-    // Lumora
-    if !frame_is_due(surface) {
+    let device = renderer.engine.device.clone();
+    let loss = renderer.engine.loss.clone();
+
+    // Before the wait: a lost card does not say when it is over
+    if loss.has_happened(&device) {
+        return Err(compositor::SurfaceError::Lost);
+    }
+
+    // Lumora: if it was not waited for before the frame
+    if !renderer.screen.wait(|| screen::gate(surface)) {
         return Err(compositor::SurfaceError::Timeout);
     }
 
+    // And after it: this is where most of the time of a frame goes
+    if loss.has_happened(&device) {
+        return Err(compositor::SurfaceError::Lost);
+    }
+
+    let result = loss
+        .guard(&device, || {
+            present_frame(
+                renderer,
+                surface,
+                viewport,
+                background_color,
+                on_pre_present,
+            )
+        })
+        .unwrap_or(Err(compositor::SurfaceError::Lost));
+
+    match result {
+        Ok(()) => renderer.screen.show(),
+        Err(
+            compositor::SurfaceError::Lost | compositor::SurfaceError::Other,
+        ) => renderer.screen.forget(),
+        Err(_) => {}
+    }
+
+    result
+}
+
+fn present_frame(
+    renderer: &mut Renderer,
+    surface: &mut wgpu::Surface<'static>,
+    viewport: &Viewport,
+    background_color: Color,
+    on_pre_present: impl FnOnce(),
+) -> Result<(), compositor::SurfaceError> {
+    let is_lost = |renderer: &Renderer| {
+        renderer.engine.loss.has_happened(&renderer.engine.device)
+    };
+
     match surface.get_current_texture() {
         Ok(frame) => {
+            let frame = Frame::new(frame);
+
             let view = &frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
@@ -301,12 +331,17 @@ pub fn present(
                 viewport,
             );
 
+            if is_lost(renderer) {
+                return Err(compositor::SurfaceError::Lost);
+            }
+
             // Present the frame
             on_pre_present();
-            frame.present();
+            frame.show();
 
             Ok(())
         }
+        Err(_error) if is_lost(renderer) => Err(compositor::SurfaceError::Lost),
         Err(error) => match error {
             wgpu::SurfaceError::Timeout => {
                 Err(compositor::SurfaceError::Timeout)
@@ -323,6 +358,55 @@ pub fn present(
     }
 }
 
+/// A frame that is drawn into and shown.
+///
+/// `wgpu` gives back to the surface a frame that is not shown, and panics when
+/// it cannot, on a lost card. This one frees what it holds of the card and
+/// asks nothing: otherwise the surface would hold it, and the device with it.
+/// The instance of `wgpu` is kept by what is left, once for each card lost.
+struct Frame {
+    texture: wgpu::Texture,
+    surface: Option<wgpu::SurfaceTexture>,
+    is_shown: bool,
+}
+
+impl Frame {
+    fn new(surface: wgpu::SurfaceTexture) -> Self {
+        Self {
+            texture: surface.texture.clone(),
+            surface: Some(surface),
+            is_shown: false,
+        }
+    }
+
+    fn show(mut self) {
+        if let Some(surface) = self.surface.take() {
+            surface.present();
+        }
+
+        self.is_shown = true;
+    }
+}
+
+impl Drop for Frame {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if self.is_shown {
+            return;
+        }
+
+        self.texture.destroy();
+
+        if let Some(surface) = self.surface.take() {
+            let surface = ManuallyDrop::new(surface);
+
+            // SAFETY: the surface texture is never looked at again, and its
+            // own drop does not run: the texture is dropped once.
+            drop(unsafe { ptr::read(&raw const surface.texture) });
+        }
+    }
+}
+
 impl graphics::Compositor for Compositor {
     type Renderer = Renderer;
     type Surface = wgpu::Surface<'static>;
@@ -335,7 +419,7 @@ impl graphics::Compositor for Compositor {
         backend: Option<&str>,
     ) -> Result<Self, graphics::Error> {
         match backend {
-            None | Some("wgpu") => {
+            None | Some("wgpu" | SOFTWARE) => {
                 let mut settings = Settings::from(settings);
 
                 if let Some(backends) = wgpu::Backends::from_env() {
@@ -346,7 +430,13 @@ impl graphics::Compositor for Compositor {
                     settings.present_mode = present_mode;
                 }
 
-                Ok(new(settings, compatible_window, shell).await?)
+                Ok(Compositor::find(
+                    settings,
+                    Some(compatible_window),
+                    shell,
+                    backend == Some(SOFTWARE),
+                )
+                .await?)
             }
             Some(backend) => Err(graphics::Error::GraphicsAdapterNotFound {
                 backend: "wgpu",
@@ -413,6 +503,18 @@ impl graphics::Compositor for Compositor {
         }
     }
 
+    fn is_screen_ready(
+        &mut self,
+        renderer: &mut Self::Renderer,
+        surface: &Self::Surface,
+        refresh: impl FnOnce() -> Option<Duration>,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        renderer
+            .screen
+            .is_ready(|| screen::gate(surface), refresh, wake)
+    }
+
     fn present(
         &mut self,
         renderer: &mut Self::Renderer,
@@ -436,6 +538,25 @@ impl graphics::Compositor for Compositor {
         viewport: &Viewport,
         background_color: Color,
     ) -> Vec<u8> {
-        renderer.screenshot(viewport, background_color)
+        let device = renderer.engine.device.clone();
+        let loss = renderer.engine.loss.clone();
+
+        (!loss.has_happened(&device))
+            .then(|| {
+                loss.guard(&device, || {
+                    renderer.screenshot(viewport, background_color)
+                })
+            })
+            .flatten()
+            .unwrap_or_else(|| {
+                // The card is lost, there is nothing to look at
+                let size = viewport.physical_size();
+
+                vec![0; size.width as usize * size.height as usize * 4]
+            })
+    }
+
+    fn is_lost(&self) -> bool {
+        self.engine.loss.has_happened(&self.engine.device)
     }
 }

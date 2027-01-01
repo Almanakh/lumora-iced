@@ -14,6 +14,9 @@ pub struct Solid {
 
     /// The [`Quad`] data of the [`Solid`].
     pub quad: Quad,
+
+    /// The pixels of the screen it may paint.
+    pub clip: [u16; 4],
 }
 
 #[derive(Debug)]
@@ -80,6 +83,8 @@ impl Pipeline {
                         "\n",
                         include_str!("../shader/vertex.wgsl"),
                         "\n",
+                        include_str!("../shader/quad/shadow.wgsl"),
+                        "\n",
                         include_str!("../shader/quad/solid.wgsl"),
                     ),
                 )),
@@ -116,6 +121,8 @@ impl Pipeline {
                             8 => Float32,
                             // Snap
                             9 => Uint32,
+                            // Clip
+                            10 => Uint16x4,
                         ),
                     }],
                     compilation_options:

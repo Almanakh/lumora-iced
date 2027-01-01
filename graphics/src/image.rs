@@ -117,7 +117,12 @@ pub fn load(handle: &image::Handle) -> Result<Buffer, image::Error> {
 
     let (width, height, pixels) = match handle {
         image::Handle::Path(_, path) => {
-            let image = ::image::open(path).map_err(to_error)?;
+            // By what is inside: the extension may lie
+            let image = ::image::ImageReader::open(path)
+                .and_then(::image::ImageReader::with_guessed_format)
+                .map_err(|error| to_error(::image::ImageError::IoError(error)))?
+                .decode()
+                .map_err(to_error)?;
 
             let operation = std::fs::File::open(path)
                 .ok()

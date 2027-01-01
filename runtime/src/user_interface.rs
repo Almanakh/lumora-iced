@@ -4,11 +4,14 @@ use crate::core::layout;
 use crate::core::mouse;
 use crate::core::overlay;
 use crate::core::renderer;
+use crate::core::touch;
 use crate::core::widget;
 use crate::core::window;
 use crate::core::{
     Clipboard, Element, InputMethod, Layout, Rectangle, Shell, Size, Vector,
 };
+
+use std::ops::Range;
 
 /// A set of interactive graphical elements with a specific [`Layout`].
 ///
@@ -410,6 +413,54 @@ where
         )
     }
 
+    /// Updates the [`UserInterface`] with events that came one after another
+    /// while the mouse was moving: `cursors` says where it was at each of them.
+    ///
+    /// [`update`](Self::update) has one cursor for all of its events. A window
+    /// that was busy gets a press together with the moves after it, and with
+    /// one cursor the press lands where the mouse is by now.
+    ///
+    /// The events are given in as few parts as possible: a new part begins
+    /// where the mouse moves after anything but a move.
+    pub fn update_each(
+        &mut self,
+        events: &[Event],
+        cursors: &[mouse::Cursor],
+        renderer: &mut Renderer,
+        clipboard: &mut dyn Clipboard,
+        messages: &mut Vec<Message>,
+    ) -> (State, Vec<event::Status>) {
+        debug_assert_eq!(events.len(), cursors.len());
+
+        let mut statuses = Vec::with_capacity(events.len());
+        let mut state: Option<State> = None;
+
+        for (part, cursor) in parts(events, cursors) {
+            let (next, part_statuses) = self.update(
+                &events[part],
+                cursor,
+                renderer,
+                clipboard,
+                messages,
+            );
+
+            statuses.extend(part_statuses);
+            state = Some(match state {
+                Some(state) => state.and(next),
+                None => next,
+            });
+        }
+
+        let state = state.unwrap_or(State::Updated {
+            mouse_interaction: mouse::Interaction::None,
+            redraw_request: window::RedrawRequest::Wait,
+            input_method: InputMethod::Disabled,
+            has_layout_changed: false,
+        });
+
+        (state, statuses)
+    }
+
     /// Draws the [`UserInterface`] with the provided [`Renderer`].
     ///
     /// It returns the current [`mouse::Interaction`]. You should update the
@@ -639,6 +690,37 @@ pub enum State {
 }
 
 impl State {
+    /// What is left to do after two updates in a row.
+    fn and(self, next: State) -> State {
+        match (self, next) {
+            (
+                State::Updated {
+                    redraw_request: earlier_redraw,
+                    input_method: earlier_input,
+                    has_layout_changed: had_layout_changed,
+                    ..
+                },
+                State::Updated {
+                    mouse_interaction,
+                    redraw_request,
+                    mut input_method,
+                    has_layout_changed,
+                },
+            ) => {
+                input_method.merge(&earlier_input);
+
+                State::Updated {
+                    mouse_interaction,
+                    redraw_request: redraw_request.min(earlier_redraw),
+                    input_method,
+                    has_layout_changed: has_layout_changed
+                        || had_layout_changed,
+                }
+            }
+            _ => State::Outdated,
+        }
+    }
+
     /// Returns whether the layout of the [`UserInterface`] has changed.
     pub fn has_layout_changed(&self) -> bool {
         match self {
@@ -647,5 +729,121 @@ impl State {
                 has_layout_changed, ..
             } => *has_layout_changed,
         }
+    }
+}
+
+/// The runs of `events` that can share one cursor, and that cursor.
+fn parts(
+    events: &[Event],
+    cursors: &[mouse::Cursor],
+) -> Vec<(Range<usize>, mouse::Cursor)> {
+    let mut parts: Vec<(Range<usize>, mouse::Cursor)> = Vec::with_capacity(1);
+    let mut is_moving = true;
+
+    for (at, (event, cursor)) in events.iter().zip(cursors).enumerate() {
+        match parts.last_mut() {
+            // Many moves in a row are one: only the last place matters
+            Some((part, last)) if is_moving || last == cursor => {
+                part.end = at + 1;
+                *last = *cursor;
+            }
+            _ => {
+                parts.push((at..at + 1, *cursor));
+                is_moving = true;
+            }
+        }
+
+        is_moving &= matches!(
+            event,
+            Event::Mouse(
+                mouse::Event::CursorMoved { .. }
+                    | mouse::Event::CursorEntered
+                    | mouse::Event::CursorLeft
+            ) | Event::Touch(touch::Event::FingerMoved { .. })
+        );
+    }
+
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Point;
+    use crate::core::time::{Duration, Instant};
+
+    #[test]
+    fn a_press_stays_where_it_was() {
+        let at = |x| mouse::Cursor::Available(Point::new(x, 0.0));
+        let to = |x| {
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(x, 0.0),
+            })
+        };
+        let press =
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let release =
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+
+        // Moves alone are one part, however many there are
+        assert_eq!(
+            parts(&[to(1.0), to(2.0), to(3.0)], &[at(1.0), at(2.0), at(3.0)]),
+            [(0..3, at(3.0))]
+        );
+
+        // So are a press and a release where the mouse stands
+        assert_eq!(
+            parts(
+                &[to(1.0), press.clone(), release.clone()],
+                &[at(1.0), at(1.0), at(1.0)]
+            ),
+            [(0..3, at(1.0))]
+        );
+
+        assert_eq!(
+            parts(
+                &[to(1.0), to(2.0), press, to(3.0), to(4.0), release, to(5.0)],
+                &[
+                    at(1.0),
+                    at(2.0),
+                    at(2.0),
+                    at(3.0),
+                    at(4.0),
+                    at(4.0),
+                    at(5.0)
+                ]
+            ),
+            [(0..3, at(2.0)), (3..6, at(4.0)), (6..7, at(5.0))]
+        );
+
+        assert_eq!(parts(&[], &[]), []);
+    }
+
+    #[test]
+    fn nothing_asked_for_is_lost_between_two_updates() {
+        let soon = Instant::now();
+        let later = soon + Duration::from_secs(3);
+        let updated = |redraw_request, has_layout_changed| State::Updated {
+            mouse_interaction: mouse::Interaction::None,
+            redraw_request,
+            input_method: InputMethod::Disabled,
+            has_layout_changed,
+        };
+
+        let both = updated(window::RedrawRequest::At(soon), true)
+            .and(updated(window::RedrawRequest::At(later), false));
+
+        assert!(both.has_layout_changed());
+        assert!(matches!(
+            both,
+            State::Updated {
+                redraw_request: window::RedrawRequest::At(at),
+                ..
+            } if at == soon
+        ));
+
+        let wait = || updated(window::RedrawRequest::Wait, false);
+        assert!(matches!(State::Outdated.and(wait()), State::Outdated));
+        assert!(matches!(wait().and(State::Outdated), State::Outdated));
     }
 }

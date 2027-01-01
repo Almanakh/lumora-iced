@@ -34,6 +34,7 @@ mod buffer;
 mod color;
 mod engine;
 mod group;
+mod loss;
 mod quad;
 mod text;
 mod triangle;
@@ -54,7 +55,7 @@ pub use iced_graphics::core;
 
 pub use wgpu;
 
-pub use engine::Engine;
+pub use engine::{Card, Engine};
 pub use layer::Layer;
 pub use primitive::Primitive;
 pub use settings::Settings;
@@ -82,6 +83,8 @@ pub struct Renderer {
     layers: layer::Stack,
 
     quad: quad::State,
+    // Lumora: which plates are seen.
+    cover: graphics::cover::Cover,
     triangle: triangle::State,
     text: text::State,
     text_viewport: text::Viewport,
@@ -96,9 +99,24 @@ pub struct Renderer {
     image_cache: std::cell::RefCell<image::Cache>,
 
     staging_belt: wgpu::util::StagingBelt,
+
+    // Lumora: the turn of the next frame of the window.
+    screen: window::screen::Screen,
 }
 
 impl Renderer {
+    /// Returns whether the graphics card is a program, and the processor draws
+    /// after all: the machine has no card, or has lost it.
+    pub fn is_software(&self) -> bool {
+        self.engine.card.is_software()
+    }
+
+    /// Returns the graphics card that draws. After a loss it is another one,
+    /// even if it is the same piece of hardware: see [`Card::id`].
+    pub fn card(&self) -> &Card {
+        &self.engine.card
+    }
+
     pub fn new(
         engine: Engine,
         default_font: Font,
@@ -110,6 +128,7 @@ impl Renderer {
             layers: layer::Stack::new(),
 
             quad: quad::State::new(),
+            cover: graphics::cover::Cover::default(),
             triangle: triangle::State::new(
                 &engine.device,
                 &engine.triangle_pipeline,
@@ -130,6 +149,7 @@ impl Renderer {
             staging_belt: wgpu::util::StagingBelt::new(
                 buffer::MAX_WRITE_SIZE as u64,
             ),
+            screen: window::screen::Screen::default(),
 
             engine,
         }
@@ -326,6 +346,14 @@ impl Renderer {
             scale_factor,
         );
 
+        self.cover.look(
+            self.layers.as_slice(),
+            self.layers.groups(),
+            scale_factor,
+            physical_bounds,
+            |layer| layer.quads.plates(),
+        );
+
         for (at, layer) in self.layers.iter().enumerate() {
             if self.group.hides(at) {
                 continue;
@@ -344,15 +372,8 @@ impl Renderer {
             if !layer.quads.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Quad);
 
-                self.quad.prepare(
-                    &self.engine.quad_pipeline,
-                    &self.engine.device,
-                    &mut self.staging_belt,
-                    encoder,
-                    &layer.quads,
-                    viewport.projection(),
-                    scale_factor,
-                );
+                self.quad
+                    .prepare(&layer.quads, |plate| self.cover.seen(at, plate));
 
                 prepare_span.finish();
             }
@@ -431,6 +452,22 @@ impl Renderer {
                 prepare_span.finish();
             }
         }
+
+        // Lumora: the plates and the words of all the layers go at once.
+        let prepare_span = debug::prepare(debug::Primitive::Quad);
+        self.quad.upload(
+            &self.engine.quad_pipeline,
+            &self.engine.device,
+            &mut self.staging_belt,
+            encoder,
+            viewport.projection(),
+            scale_factor,
+        );
+        prepare_span.finish();
+
+        let prepare_span = debug::prepare(debug::Primitive::Text);
+        self.text.upload(&self.engine.device, encoder);
+        prepare_span.finish();
     }
 
     /// The layers with shapes that are seen, in order.
@@ -536,9 +573,9 @@ impl Renderer {
                                         .components();
 
                                 wgpu::Color {
-                                    r: f64::from(r),
-                                    g: f64::from(g),
-                                    b: f64::from(b),
+                                    r: f64::from(r * a),
+                                    g: f64::from(g * a),
+                                    b: f64::from(b * a),
                                     a: f64::from(a),
                                 }
                             }),
@@ -607,7 +644,6 @@ impl Renderer {
                     &self.engine.quad_pipeline,
                     quad_layer,
                     scissor_rect,
-                    &layer.quads,
                     &mut render_pass,
                 );
                 render_span.finish();
@@ -763,7 +799,8 @@ impl Renderer {
         let _ = ManuallyDrop::into_inner(render_pass);
 
         while let Some(group) = open.pop() {
-            self.group.lay(&self.engine.group_pipeline, encoder, frame, group);
+            self.group
+                .lay(&self.engine.group_pipeline, encoder, frame, group);
         }
         self.group.finish(
             &self.engine.group_pipeline,
@@ -916,11 +953,19 @@ impl core::image::Renderer for Renderer {
         &self,
         handle: &Self::Handle,
     ) -> Result<core::image::Allocation, core::image::Error> {
-        self.image_cache.borrow_mut().load_image(
-            &self.engine.device,
-            &self.engine.queue,
-            handle,
-        )
+        let engine = &self.engine;
+
+        engine
+            .loss
+            .guard(&engine.device, || {
+                self.image_cache.borrow_mut().load_image(
+                    &engine.device,
+                    &engine.queue,
+                    handle,
+                )
+            })
+            // There is no memory at all on a lost card
+            .unwrap_or(Err(core::image::Error::OutOfMemory))
     }
 
     fn measure_image(&self, handle: &Self::Handle) -> Option<core::Size<u32>> {
@@ -1065,7 +1110,7 @@ impl renderer::Headless for Renderer {
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits {
                     max_bind_groups: 2,
-                    ..wgpu::Limits::default()
+                    ..wgpu::Limits::default().using_resolution(adapter.limits())
                 },
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,

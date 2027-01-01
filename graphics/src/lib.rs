@@ -16,6 +16,7 @@ pub mod blur;
 pub mod cache;
 pub mod color;
 pub mod compositor;
+pub mod cover;
 pub mod damage;
 pub mod error;
 pub mod gradient;

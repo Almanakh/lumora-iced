@@ -14,6 +14,9 @@ pub struct Gradient {
 
     /// The [`Quad`] data of the [`Gradient`].
     pub quad: Quad,
+
+    /// The pixels of the screen it may paint.
+    pub clip: [u16; 4],
 }
 
 #[allow(unsafe_code)]
@@ -89,6 +92,8 @@ impl Pipeline {
                             "\n",
                             include_str!("../shader/vertex.wgsl"),
                             "\n",
+                            include_str!("../shader/quad/shadow.wgsl"),
+                            "\n",
                             include_str!("../shader/quad/gradient.wgsl"),
                             "\n",
                             include_str!("../shader/color.wgsl"),
@@ -122,22 +127,26 @@ impl Pipeline {
                                 4 => Uint32x4,
                                 // Direction
                                 5 => Float32x4,
-                                // Position & Scale
-                                6 => Float32x4,
+                                // Position
+                                6 => Float32x2,
+                                // Scale
+                                7 => Float32x2,
                                 // Border color
-                                7 => Float32x4,
-                                // Border radius
                                 8 => Float32x4,
+                                // Border radius
+                                9 => Float32x4,
                                 // Border width
-                                9 => Float32,
-                                // Shadow color (unused)
-                                10 => Float32x4,
-                                // Shadow offset (unused)
-                                11 => Float32x2,
-                                // Shadow blur radius (unused)
-                                12 => Float32,
+                                10 => Float32,
+                                // Shadow color
+                                11 => Float32x4,
+                                // Shadow offset
+                                12 => Float32x2,
+                                // Shadow blur radius
+                                13 => Float32,
                                 // Snap
-                                13 => Uint32,
+                                14 => Uint32,
+                                // Clip
+                                15 => Uint16x4,
                             ),
                         }],
                         compilation_options:
