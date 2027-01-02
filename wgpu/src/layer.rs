@@ -6,7 +6,7 @@ use crate::graphics::Mesh;
 use crate::graphics::color;
 use crate::graphics::layer;
 use crate::graphics::mesh;
-use crate::graphics::text::{Editor, Paragraph};
+use crate::graphics::text::{Editor, Held, Paragraph};
 use crate::image::{self, Image};
 use crate::primitive::{self, Primitive};
 use crate::quad::{self, Quad};
@@ -25,6 +25,7 @@ pub struct Layer {
     pub text: text::Batch,
     pending_meshes: Vec<Mesh>,
     pending_text: Vec<Text>,
+    held: Held,
 }
 
 impl Layer {
@@ -330,6 +331,7 @@ impl graphics::Layer for Layer {
         self.images.clear();
         self.pending_meshes.clear();
         self.pending_text.clear();
+        self.held.clear();
     }
 
     fn start(&self) -> usize {
@@ -386,6 +388,18 @@ impl graphics::Layer for Layer {
         self.primitives.append(&mut layer.primitives);
         self.images.append(&mut layer.images);
         self.text.append(&mut layer.text);
+        self.held.append(&mut layer.held);
+    }
+
+    fn hold(&mut self) {
+        self.held.hold(self.text.iter().flat_map(|item| match item {
+            text::Item::Group { text, .. } => text.as_slice(),
+            text::Item::Cached { cache, .. } => cache.text(),
+        }));
+    }
+
+    fn is_whole(&self) -> bool {
+        self.held.is_whole()
     }
 
     fn ink(&self) -> Option<Rectangle> {
@@ -448,6 +462,7 @@ impl Default for Layer {
             images: image::Batch::default(),
             pending_meshes: Vec::new(),
             pending_text: Vec::new(),
+            held: Held::default(),
         }
     }
 }

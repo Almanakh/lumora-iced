@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Everything from `[0.14.0]` down is the change log of iced. Above it is that of lumora-iced, a fork of it.
 
+## lumora-iced 0.14.3 - 2027-01-02
+
+### Fixed
+- `wgpu`: a part of a frame drawn again with `draw_kept` lost the words of a text that had been laid out for another width since: a list that tries its rows without a bar and then beside it, a box with a ratio. Both renderers hold the texts of such a part now, `Layer::hold`.
+- `draw_kept` drew a part with a `text_editor` that had changed or had been laid out again without its words. It answers `false` now, and the part is recorded anew, `Layer::is_whole`.
+
 ## lumora-iced 0.14.2 - 2027-01-02
 
 ### Added

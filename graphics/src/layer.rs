@@ -50,6 +50,16 @@ pub trait Layer: Default {
     fn ink(&self) -> Option<Rectangle> {
         (self.end() > 0).then(|| self.bounds())
     }
+
+    /// Called once for a [`Layer`] the next frames may take as it is. What its
+    /// texts only point to has to outlive their widgets: a paragraph that is laid out anew for another
+    /// width is another one.
+    fn hold(&mut self) {}
+
+    /// Whether all that was drawn in a [`Layer`] that is held is still there.
+    fn is_whole(&self) -> bool {
+        true
+    }
 }
 
 /// Several layers that are drawn on their own and laid as one picture.
@@ -285,14 +295,21 @@ impl<T: Layer> Stack<T> {
             part.layers.end = self.active_count;
             part.groups.end = self.groups.len();
             part.parts = inside;
+
+            // The parts inside of it are held with it.
+            if self.recorded.is_empty() {
+                for layer in &mut self.layers[part.layers.clone()] {
+                    layer.hold();
+                }
+            }
         }
         self.go_on();
 
         kept
     }
 
-    /// Takes a part of the last frame; `false` if it is not there or stood
-    /// under another clip or [`Transformation`].
+    /// Takes a part of the last frame; `false` if it is not there, stood under
+    /// another clip or [`Transformation`] or is not [whole](Layer::is_whole).
     pub fn reuse(&mut self, kept: &renderer::Kept) -> bool {
         let clip = self.layers[self.current].bounds();
         let transformation = self.transformation();
@@ -309,6 +326,10 @@ impl<T: Layer> Stack<T> {
             self.last.parts[at].layers.clone(),
             self.last.parts[at].groups.clone(),
         );
+        if !self.last.layers[layers.clone()].iter().all(T::is_whole) {
+            return false;
+        }
+
         let (first_layer, first_group) = (self.active_count, self.groups.len());
         let parent = self.open.last().copied();
 
@@ -590,13 +611,17 @@ mod tests {
     struct Marks {
         bounds: Rectangle,
         marks: Vec<u32>,
+        held: usize,
     }
+
+    /// What is gone from a layer that is held.
+    const GONE: u32 = 99;
 
     impl Layer for Marks {
         fn with_bounds(bounds: Rectangle) -> Self {
             Self {
                 bounds,
-                marks: Vec::new(),
+                ..Self::default()
             }
         }
 
@@ -613,6 +638,7 @@ mod tests {
         fn reset(&mut self) {
             self.bounds = Rectangle::INFINITE;
             self.marks.clear();
+            self.held = 0;
         }
 
         fn start(&self) -> usize {
@@ -625,6 +651,14 @@ mod tests {
 
         fn merge(&mut self, layer: &mut Self) {
             self.marks.append(&mut layer.marks);
+        }
+
+        fn hold(&mut self) {
+            self.held += 1;
+        }
+
+        fn is_whole(&self) -> bool {
+            !self.marks.contains(&GONE)
         }
     }
 
@@ -805,6 +839,29 @@ mod tests {
         });
         assert_eq!(twice, [true, false], "it is one part");
         assert_eq!(count(&stack), 9);
+    }
+
+    #[test]
+    fn a_part_is_held_and_taken_while_it_is_whole() {
+        let held = |stack: &Stack<Marks>| -> Vec<_> {
+            (stack.iter().filter(|layer| !layer.marks.is_empty()))
+                .map(|layer| (layer.marks[0], layer.held))
+                .collect()
+        };
+        let mut stack = Stack::new();
+        let [kept, _] = frame(&mut stack, 0, part);
+        let once = [(21, 0), (8, 0), (10, 1), (11, 1), (12, 1), (13, 1)];
+        assert_eq!(held(&stack)[..6], once, "with the part inside of it");
+
+        assert!(frame(&mut stack, 0, |stack| stack.reuse(&kept)));
+        assert_eq!(held(&stack)[..6], once);
+
+        let layer = (stack.layers.iter_mut())
+            .find(|layer| layer.marks == [13])
+            .expect("the layer of the part inside");
+        layer.marks.push(GONE);
+        assert!(!frame(&mut stack, 0, |stack| stack.reuse(&kept)));
+        assert_eq!(shown(&stack).len(), 3, "nothing of it is drawn");
     }
 
     #[test]

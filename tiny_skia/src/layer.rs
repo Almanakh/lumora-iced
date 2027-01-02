@@ -8,7 +8,7 @@ use crate::core::{
 use crate::graphics::damage;
 use crate::graphics::layer;
 use crate::graphics::text::cache::{self, Cache};
-use crate::graphics::text::{Editor, Paragraph, Text, font_system};
+use crate::graphics::text::{Editor, Held, Paragraph, Text, font_system};
 use crate::graphics::{self, Image};
 
 use std::sync::Arc;
@@ -26,6 +26,7 @@ pub struct Layer {
     /// next frame. `text` does not hold them, and iced makes a paragraph anew when its width changes:
     /// a list laid out twice, without its bar and with it, was repainted in every frame.
     paragraphs: Vec<Paragraph>,
+    held: Held,
 }
 
 impl Layer {
@@ -452,6 +453,7 @@ impl Default for Layer {
             text: Vec::new(),
             images: Vec::new(),
             paragraphs: Vec::new(),
+            held: Held::default(),
         }
     }
 }
@@ -482,6 +484,7 @@ impl graphics::Layer for Layer {
         self.text.clear();
         self.images.clear();
         self.paragraphs.clear();
+        self.held.clear();
     }
 
     fn start(&self) -> usize {
@@ -530,6 +533,15 @@ impl graphics::Layer for Layer {
         self.text.append(&mut layer.text);
         self.images.append(&mut layer.images);
         self.paragraphs.append(&mut layer.paragraphs);
+        self.held.append(&mut layer.held);
+    }
+
+    fn hold(&mut self) {
+        self.held.hold(self.text.iter().flat_map(Item::as_slice));
+    }
+
+    fn is_whole(&self) -> bool {
+        self.held.is_whole()
     }
 
     fn ink(&self) -> Option<Rectangle> {

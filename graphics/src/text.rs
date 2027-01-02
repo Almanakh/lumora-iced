@@ -114,6 +114,56 @@ impl Text {
     }
 }
 
+/// What the texts of a layer point to, for the frames that take the layer as it is.
+#[derive(Debug, Default, Clone)]
+pub struct Held {
+    paragraphs: Vec<Paragraph>,
+    // An editor has one owner, who takes it apart to change it: it can only be watched.
+    watched: Vec<Text>,
+}
+
+impl Held {
+    /// Holds what `texts` point to, in place of all that was held before.
+    pub fn hold<'a>(&mut self, texts: impl Iterator<Item = &'a Text>) {
+        let mut held = Self::default();
+
+        for text in texts {
+            match text {
+                Text::Paragraph { paragraph, .. } => {
+                    held.paragraphs.extend(paragraph.upgrade());
+                }
+                Text::Editor { .. } | Text::Raw { .. } => {
+                    held.watched.push(text.clone());
+                }
+                Text::Cached { .. } => {}
+            }
+        }
+
+        *self = held;
+    }
+
+    /// Whether all of it is still there.
+    pub fn is_whole(&self) -> bool {
+        self.watched.iter().all(|text| match text {
+            Text::Editor { editor, .. } => editor.upgrade().is_some(),
+            Text::Raw { raw, .. } => raw.buffer.strong_count() > 0,
+            Text::Paragraph { .. } | Text::Cached { .. } => true,
+        })
+    }
+
+    /// Takes all that `other` holds.
+    pub fn append(&mut self, other: &mut Self) {
+        self.paragraphs.append(&mut other.paragraphs);
+        self.watched.append(&mut other.watched);
+    }
+
+    /// Lets go of all of it.
+    pub fn clear(&mut self) {
+        self.paragraphs.clear();
+        self.watched.clear();
+    }
+}
+
 /// The regular variant of the [Fira Sans] font.
 ///
 /// It is loaded as part of the default fonts when the `fira-sans`

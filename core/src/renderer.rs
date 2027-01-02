@@ -117,11 +117,8 @@ pub trait Renderer {
 
     /// Draws a part of the last frame again, without recording anything.
     ///
-    /// Returns `false`, with nothing drawn, if the part is not in the last frame or stood there under
-    /// another clip or [`Transformation`]: record it anew then.
-    ///
-    /// As in any frame, the paragraphs and the editors it shows have to be alive: a renderer does not hold
-    /// them.
+    /// Returns `false`, with nothing drawn, if the part is not in the last frame, stood there under
+    /// another clip or [`Transformation`], or shows an editor that is not as it was: record it anew then.
     fn draw_kept(&mut self, _kept: &Kept) -> bool {
         false
     }
