@@ -840,6 +840,22 @@ impl core::Renderer for Renderer {
         self.layers.pop_group();
     }
 
+    fn start_kept(&mut self) {
+        self.layers.push_kept();
+    }
+
+    fn end_kept(&mut self) -> Option<renderer::Kept> {
+        Some(self.layers.pop_kept())
+    }
+
+    fn draw_kept(&mut self, kept: &renderer::Kept) -> bool {
+        self.layers.reuse(kept)
+    }
+
+    fn place(&self) -> Option<renderer::Place> {
+        Some(self.layers.place())
+    }
+
     fn start_transformation(&mut self, transformation: Transformation) {
         self.layers.push_transformation(transformation);
     }

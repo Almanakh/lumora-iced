@@ -9,7 +9,7 @@ use crate::core::widget::text::{
 use crate::core::widget::tree::{self, Tree};
 use crate::core::{
     self, Clipboard, Color, Element, Event, Layout, Length, Pixels, Point,
-    Rectangle, Shell, Size, Vector, Widget,
+    Rectangle, Shadow, Shell, Size, Vector, Widget,
 };
 
 /// A bunch of [`Rich`] text.
@@ -36,6 +36,7 @@ pub struct Rich<
     class: Theme::Class<'a>,
     hovered_link: Option<usize>,
     on_link_click: Option<Box<dyn Fn(Link) -> Message + 'a>>,
+    shadows: Vec<Shadow>,
 }
 
 impl<'a, Link, Message, Theme, Renderer>
@@ -61,6 +62,7 @@ where
             class: Theme::default(),
             hovered_link: None,
             on_link_click: None,
+            shadows: Vec::new(),
         }
     }
 
@@ -142,6 +144,16 @@ where
         on_link_click: impl Fn(Link) -> Message + 'a,
     ) -> Self {
         self.on_link_click = Some(Box::new(on_link_click));
+        self
+    }
+
+    /// Adds a shadow of the letters: `text-shadow`. Of a few of them the first lies
+    /// on top, as in CSS. Spans with a color of their own throw the same one.
+    ///
+    /// Every shadow is a picture of its own in every frame that is drawn: it is for a heading, not for
+    /// every line of a list.
+    pub fn shadow(mut self, shadow: Shadow) -> Self {
+        self.shadows.push(shadow);
         self
     }
 
@@ -270,105 +282,108 @@ where
 
         let style = theme.style(&self.class);
 
-        for (index, span) in self.spans.as_ref().as_ref().iter().enumerate() {
-            let is_hovered_link = self.on_link_click.is_some()
-                && Some(index) == self.hovered_link;
+        let spans = self.spans.as_ref().as_ref();
+        let translation = layout.position() - Point::ORIGIN;
 
-            if span.highlight.is_some()
-                || span.underline
-                || span.strikethrough
-                || is_hovered_link
-            {
-                let translation = layout.position() - Point::ORIGIN;
-                let regions = state.paragraph.span_bounds(index);
+        for (index, span) in spans.iter().enumerate() {
+            let Some(highlight) = span.highlight else {
+                continue;
+            };
 
-                if let Some(highlight) = span.highlight {
-                    for bounds in &regions {
-                        let bounds = Rectangle::new(
-                            bounds.position()
-                                - Vector::new(
-                                    span.padding.left,
-                                    span.padding.top,
-                                ),
-                            bounds.size()
-                                + Size::new(span.padding.x(), span.padding.y()),
-                        );
+            for bounds in state.paragraph.span_bounds(index) {
+                let bounds = Rectangle::new(
+                    bounds.position()
+                        - Vector::new(span.padding.left, span.padding.top),
+                    bounds.size()
+                        + Size::new(span.padding.x(), span.padding.y()),
+                );
 
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: bounds + translation,
-                                border: highlight.border,
-                                ..Default::default()
-                            },
-                            highlight.background,
-                        );
-                    }
-                }
-
-                if span.underline || span.strikethrough || is_hovered_link {
-                    let size = span
-                        .size
-                        .or(self.size)
-                        .unwrap_or(renderer.default_size());
-
-                    let line_height = span
-                        .line_height
-                        .unwrap_or(self.line_height)
-                        .to_absolute(size);
-
-                    let color = span
-                        .color
-                        .or(style.color)
-                        .unwrap_or(defaults.text_color);
-
-                    let baseline = translation
-                        + Vector::new(
-                            0.0,
-                            size.0 + (line_height.0 - size.0) / 2.0,
-                        );
-
-                    if span.underline || is_hovered_link {
-                        for bounds in &regions {
-                            renderer.fill_quad(
-                                renderer::Quad {
-                                    bounds: Rectangle::new(
-                                        bounds.position() + baseline
-                                            - Vector::new(0.0, size.0 * 0.08),
-                                        Size::new(bounds.width, 1.0),
-                                    ),
-                                    ..Default::default()
-                                },
-                                color,
-                            );
-                        }
-                    }
-
-                    if span.strikethrough {
-                        for bounds in &regions {
-                            renderer.fill_quad(
-                                renderer::Quad {
-                                    bounds: Rectangle::new(
-                                        bounds.position() + baseline
-                                            - Vector::new(0.0, size.0 / 2.0),
-                                        Size::new(bounds.width, 1.0),
-                                    ),
-                                    ..Default::default()
-                                },
-                                color,
-                            );
-                        }
-                    }
-                }
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: bounds + translation,
+                        border: highlight.border,
+                        ..Default::default()
+                    },
+                    highlight.background,
+                );
             }
         }
 
-        text::draw(
+        // The lines under the letters and through them
+        let draw_lines = |renderer: &mut Renderer, shade: Option<Color>| {
+            for (index, span) in spans.iter().enumerate() {
+                let is_hovered_link = self.on_link_click.is_some()
+                    && Some(index) == self.hovered_link;
+
+                if !(span.underline || span.strikethrough || is_hovered_link) {
+                    continue;
+                }
+
+                let size =
+                    span.size.or(self.size).unwrap_or(renderer.default_size());
+
+                let line_height = span
+                    .line_height
+                    .unwrap_or(self.line_height)
+                    .to_absolute(size);
+
+                let color = shade
+                    .or(span.color)
+                    .or(style.color)
+                    .unwrap_or(defaults.text_color);
+
+                let baseline = translation
+                    + Vector::new(0.0, size.0 + (line_height.0 - size.0) / 2.0);
+
+                let regions = state.paragraph.span_bounds(index);
+
+                let mut draw_line = |above: f32| {
+                    for bounds in &regions {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(
+                                    bounds.position() + baseline
+                                        - Vector::new(0.0, above),
+                                    Size::new(bounds.width, 1.0),
+                                ),
+                                ..Default::default()
+                            },
+                            color,
+                        );
+                    }
+                };
+
+                if span.underline || is_hovered_link {
+                    draw_line(size.0 * 0.08);
+                }
+
+                if span.strikethrough {
+                    draw_line(size.0 / 2.0);
+                }
+            }
+        };
+
+        let bounds = layout.bounds();
+
+        text::draw_with_shadows(
             renderer,
-            defaults,
-            layout.bounds(),
-            &state.paragraph,
-            style,
+            &self.shadows,
+            bounds,
             viewport,
+            |renderer, shade, viewport| {
+                draw_lines(renderer, shade);
+
+                text::draw(
+                    renderer,
+                    defaults,
+                    bounds,
+                    &state.paragraph,
+                    Style {
+                        color: shade.or(style.color),
+                    },
+                    viewport,
+                );
+            },
         );
     }
 

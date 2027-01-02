@@ -12,6 +12,12 @@ pub struct Font {
     pub stretch: Stretch,
     /// The [`Style`] of the [`Font`].
     pub style: Style,
+    /// The room after every letter, on top of its own: `letter-spacing`.
+    /// Less than zero brings the letters together.
+    ///
+    /// It is a part of the font so that it goes wherever words go: a canvas, a field and a measured
+    /// line have it too.
+    pub letter_spacing: Em,
 }
 
 impl Font {
@@ -21,6 +27,7 @@ impl Font {
         weight: Weight::Normal,
         stretch: Stretch::Normal,
         style: Style::Normal,
+        letter_spacing: Em::ZERO,
     };
 
     /// A monospaced font with normal [`Weight`].
@@ -36,6 +43,62 @@ impl Font {
             family: Family::Name(name),
             ..Self::DEFAULT
         }
+    }
+
+    /// The same [`Font`] with so much more room after every letter, in shares
+    /// of its size: `0.05` is the `letter-spacing: 0.05em` of CSS.
+    ///
+    /// Letters that the font draws as one, such as "fi", are drawn apart then, as in a browser.
+    #[must_use]
+    pub const fn letter_spacing(self, em: f32) -> Self {
+        Font {
+            letter_spacing: Em::new(em),
+            ..self
+        }
+    }
+}
+
+/// A length in shares of the size of the letters, the `em` of CSS.
+///
+/// A [`Font`] is a key of the texts that are remembered, and is compared with others in patterns, so the
+/// number is kept as its bits: equal lengths are equal bits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Em(u32);
+
+impl Em {
+    /// Nothing.
+    pub const ZERO: Self = Self(0);
+
+    /// So many sizes of the letters.
+    pub const fn new(em: f32) -> Self {
+        // There are two zeros
+        if em == 0.0 {
+            Self::ZERO
+        } else {
+            Self(em.to_bits())
+        }
+    }
+
+    /// How many sizes of the letters it is.
+    pub const fn get(self) -> f32 {
+        f32::from_bits(self.0)
+    }
+
+    /// The length in pixels beside letters of the given size.
+    pub fn to_absolute(self, size: impl Into<crate::Pixels>) -> f32 {
+        self.get() * size.into().0
+    }
+}
+
+impl From<f32> for Em {
+    fn from(em: f32) -> Self {
+        Self::new(em)
+    }
+}
+
+impl std::fmt::Debug for Em {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Em").field(&self.get()).finish()
     }
 }
 
@@ -108,4 +171,24 @@ pub enum Style {
     Normal,
     Italic,
     Oblique,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_length_is_a_key() {
+        use std::collections::HashSet;
+
+        assert_eq!(Em::new(-0.0), Em::ZERO);
+        assert_eq!(Em::new(f32::NAN), Em::new(f32::NAN));
+        assert_eq!(Em::new(-0.05).get(), -0.05);
+        assert_ne!(Font::DEFAULT.letter_spacing(0.1), Font::DEFAULT);
+
+        let fonts: HashSet<Font> = [0.0, -0.0, 0.1, 0.1, 0.2]
+            .map(|em| Font::MONOSPACE.letter_spacing(em))
+            .into();
+        assert_eq!(fonts.len(), 3);
+    }
 }

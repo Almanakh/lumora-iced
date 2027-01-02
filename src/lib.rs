@@ -532,7 +532,7 @@ pub use crate::core::gradient;
 pub use crate::core::padding;
 pub use crate::core::theme;
 // Lumora: what is done to a part drawn as one picture, `widget::group`.
-pub use crate::core::renderer::Filter;
+pub use crate::core::renderer::{Blend, Filter};
 pub use crate::core::{
     Affine, Alignment, Animation, Background, Border, Color, ContentFit, Degrees,
     Function, Gradient, Length, Never, Padding, Pixels, Point, Radians,

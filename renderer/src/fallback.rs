@@ -68,6 +68,22 @@ where
         delegate!(self, renderer, renderer.end_group());
     }
 
+    fn start_kept(&mut self) {
+        delegate!(self, renderer, renderer.start_kept());
+    }
+
+    fn end_kept(&mut self) -> Option<renderer::Kept> {
+        delegate!(self, renderer, renderer.end_kept())
+    }
+
+    fn draw_kept(&mut self, kept: &renderer::Kept) -> bool {
+        delegate!(self, renderer, renderer.draw_kept(kept))
+    }
+
+    fn place(&self) -> Option<renderer::Place> {
+        delegate!(self, renderer, renderer.place())
+    }
+
     fn start_transformation(&mut self, transformation: Transformation) {
         delegate!(
             self,

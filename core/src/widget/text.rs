@@ -28,7 +28,8 @@ use crate::text;
 use crate::text::paragraph::{self, Paragraph};
 use crate::widget::tree::{self, Tree};
 use crate::{
-    Color, Element, Layout, Length, Pixels, Rectangle, Size, Theme, Widget,
+    Color, Element, Layout, Length, Pixels, Rectangle, Shadow, Size, Theme,
+    Widget,
 };
 
 pub use text::{Alignment, LineHeight, Shaping, Wrapping};
@@ -63,6 +64,7 @@ where
     fragment: text::Fragment<'a>,
     format: Format<Renderer::Font>,
     class: Theme::Class<'a>,
+    shadows: Vec<Shadow>,
 }
 
 impl<'a, Theme, Renderer> Text<'a, Theme, Renderer>
@@ -76,6 +78,7 @@ where
             fragment: fragment.into_fragment(),
             format: Format::default(),
             class: Theme::default(),
+            shadows: Vec::new(),
         }
     }
 
@@ -152,6 +155,16 @@ where
     /// Sets the [`Wrapping`] strategy of the [`Text`].
     pub fn wrapping(mut self, wrapping: Wrapping) -> Self {
         self.format.wrapping = wrapping;
+        self
+    }
+
+    /// Adds a shadow of the letters: `text-shadow`. Of a few of them the first lies
+    /// on top, as in CSS.
+    ///
+    /// Every shadow is a picture of its own in every frame that is drawn: it is for a heading, not for
+    /// every line of a list.
+    pub fn shadow(mut self, shadow: Shadow) -> Self {
+        self.shadows.push(shadow);
         self
     }
 
@@ -243,14 +256,20 @@ where
     ) {
         let state = tree.state.downcast_ref::<State<Renderer::Paragraph>>();
         let style = theme.style(&self.class);
+        let bounds = layout.bounds();
 
-        draw(
+        draw_with_shadows(
             renderer,
-            defaults,
-            layout.bounds(),
-            state.raw(),
-            style,
+            &self.shadows,
+            bounds,
             viewport,
+            |renderer, shade, viewport| {
+                let style = Style {
+                    color: shade.or(style.color),
+                };
+
+                draw(renderer, defaults, bounds, state.raw(), style, viewport);
+            },
         );
     }
 
@@ -355,6 +374,46 @@ pub fn draw<Renderer>(
         appearance.color.unwrap_or(style.text_color),
         *viewport,
     );
+}
+
+/// Draws some text over its shadows.
+///
+/// `ink` draws the letters, and what belongs to them as a line under them does, for the given viewport:
+/// in the color of a shadow, or in their own if there is none. What it draws for a shadow in another
+/// color is a shadow all the same.
+pub fn draw_with_shadows<Renderer>(
+    renderer: &mut Renderer,
+    shadows: &[Shadow],
+    bounds: Rectangle,
+    viewport: &Rectangle,
+    ink: impl Fn(&mut Renderer, Option<Color>, &Rectangle),
+) where
+    Renderer: renderer::Renderer,
+{
+    if shadows.is_empty() {
+        return ink(renderer, None, viewport);
+    }
+
+    // The last one lies lowest
+    for shadow in shadows.iter().rev() {
+        let group = renderer::Group::shadow(bounds, *shadow);
+
+        // What is out of the view may throw its shadow into it
+        let viewport = (*viewport - shadow.offset).expand(group.filter.reach());
+
+        // The letters are as dark in the picture as they can be, and it is made paler as a whole
+        let color = Color {
+            a: 1.0,
+            ..shadow.color
+        };
+
+        renderer.with_group(group, |renderer| {
+            ink(renderer, Some(color), &viewport);
+        });
+    }
+
+    // Groups lie over the layer they are in, and the letters over them
+    renderer.with_layer(*viewport, |renderer| ink(renderer, None, viewport));
 }
 
 impl<'a, Message, Theme, Renderer> From<Text<'a, Theme, Renderer>>

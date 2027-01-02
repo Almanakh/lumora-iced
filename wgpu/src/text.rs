@@ -548,6 +548,7 @@ fn add(
 
     let text_areas = sections.iter().zip(allocations.iter()).filter_map(
         |(section, allocation)| {
+            let mut shifts: &[f32] = &[];
             let (buffer, position, color, clip_bounds, transformation) =
                 match section {
                     Text::Paragraph {
@@ -561,6 +562,8 @@ fn add(
                         else {
                             return None;
                         };
+
+                        shifts = paragraph.shifts();
 
                         (
                             paragraph.buffer(),
@@ -661,20 +664,25 @@ fn add(
                 &(clip_bounds * transformation * layer_transformation),
             )?;
 
-            Some(cryoglyph::TextArea {
-                buffer,
-                left: position.x,
-                top: position.y,
-                scale: transformation.scale_factor()
-                    * layer_transformation.scale_factor(),
-                bounds: cryoglyph::TextBounds {
-                    left: clip_bounds.x.round() as i32,
-                    top: clip_bounds.y.round() as i32,
-                    right: (clip_bounds.x + clip_bounds.width).round() as i32,
-                    bottom: (clip_bounds.y + clip_bounds.height).round() as i32,
+            Some((
+                cryoglyph::TextArea {
+                    buffer,
+                    left: position.x,
+                    top: position.y,
+                    scale: transformation.scale_factor()
+                        * layer_transformation.scale_factor(),
+                    bounds: cryoglyph::TextBounds {
+                        left: clip_bounds.x.round() as i32,
+                        top: clip_bounds.y.round() as i32,
+                        right: (clip_bounds.x + clip_bounds.width).round()
+                            as i32,
+                        bottom: (clip_bounds.y + clip_bounds.height).round()
+                            as i32,
+                    },
+                    default_color: to_color(color),
                 },
-                default_color: to_color(color),
-            })
+                shifts,
+            ))
         },
     );
 

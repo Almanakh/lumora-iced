@@ -25,6 +25,7 @@ pub mod float;
 pub mod group;
 pub mod grid;
 pub mod keyed;
+pub mod mask;
 pub mod overlay;
 pub mod pane_grid;
 pub mod pick_list;
@@ -67,6 +68,7 @@ pub use container::Container;
 #[doc(no_inline)]
 pub use float::Float;
 pub use group::Group;
+pub use mask::Mask;
 #[doc(no_inline)]
 pub use grid::Grid;
 #[doc(no_inline)]
@@ -139,6 +141,9 @@ pub mod canvas;
 #[cfg(feature = "canvas")]
 #[doc(no_inline)]
 pub use canvas::Canvas;
+
+#[cfg(feature = "canvas")]
+pub use mask::clip_path;
 
 #[cfg(feature = "qr_code")]
 pub mod qr_code;

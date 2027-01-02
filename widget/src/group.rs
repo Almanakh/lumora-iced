@@ -25,12 +25,12 @@ use crate::core::border;
 use crate::core::layout;
 use crate::core::mouse;
 use crate::core::overlay;
-use crate::core::renderer::{self, Filter};
+use crate::core::renderer::{self, Blend, Filter};
 use crate::core::widget::Tree;
 use crate::core::widget::tree;
 use crate::core::{
     Affine, Clipboard, Element, Event, Layout, Length, Point, Radians,
-    Rectangle, Shell, Size, Vector, Widget,
+    Rectangle, Shadow, Shell, Size, Vector, Widget,
 };
 
 /// A widget that draws its content as one picture; the effects of CSS are done to the picture.
@@ -42,9 +42,12 @@ pub struct Group<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer>
     content: Element<'a, Message, Theme, Renderer>,
     opacity: f32,
     filter: Filter,
+    shadows: Vec<Shadow>,
     backdrop: Filter,
     radius: border::Radius,
     clip: bool,
+    blend: Blend,
+    isolate: bool,
     translate: Vector,
     rotate: Radians,
     scale: Vector,
@@ -61,9 +64,12 @@ impl<'a, Message, Theme, Renderer> Group<'a, Message, Theme, Renderer> {
             content: content.into(),
             opacity: 1.0,
             filter: Filter::NONE,
+            shadows: Vec::new(),
             backdrop: Filter::NONE,
             radius: border::Radius::default(),
             clip: false,
+            blend: Blend::Normal,
+            isolate: false,
             translate: Vector::ZERO,
             rotate: Radians(0.0),
             scale: Vector::new(1.0, 1.0),
@@ -90,6 +96,32 @@ impl<'a, Message, Theme, Renderer> Group<'a, Message, Theme, Renderer> {
     #[must_use]
     pub fn blur(mut self, deviation: f32) -> Self {
         self.filter = self.filter.blur(deviation);
+        self
+    }
+
+    /// `filter: drop-shadow()`: a shadow of everything that is seen in the picture, by
+    /// its shape and not by its box, after the rest of the [`filter`](Self::filter). It may be called
+    /// more than once; the first shadow lies on top.
+    ///
+    /// The content is drawn once more for each, so a shadow is for one thing and not for a thousand.
+    #[must_use]
+    pub fn drop_shadow(mut self, shadow: impl Into<Shadow>) -> Self {
+        self.shadows.push(shadow.into());
+        self
+    }
+
+    /// `mix-blend-mode`: how the picture is laid on what is under it.
+    #[must_use]
+    pub fn blend(mut self, blend: Blend) -> Self {
+        self.blend = blend;
+        self
+    }
+
+    /// `isolation: isolate`: what is blended in the content is not blended with what
+    /// is under it.
+    #[must_use]
+    pub fn isolate(mut self, isolate: bool) -> Self {
+        self.isolate = isolate;
         self
     }
 
@@ -176,6 +208,8 @@ impl<'a, Message, Theme, Renderer> Group<'a, Message, Theme, Renderer> {
             opacity: self.opacity,
             filter: self.filter,
             backdrop: self.backdrop,
+            blend: self.blend,
+            isolate: self.isolate,
             transform: transform
                 .then(Affine::translate(self.translate.x, self.translate.y)),
             ..renderer::Group::new(bounds)
@@ -318,19 +352,22 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let group = self.placed(layout.bounds());
+        let bounds = layout.bounds();
+        let group = self.placed(bounds);
+        let cursor = seen_from(&group, cursor);
+        let viewport = seen_in(&group, viewport);
 
-        renderer.with_group(group, |renderer| {
-            self.content.as_widget().draw(
-                tree,
-                renderer,
-                theme,
-                style,
-                layout,
-                seen_from(&group, cursor),
-                &seen_in(&group, viewport),
-            );
-        });
+        renderer::draw_with_shadows(
+            renderer,
+            group,
+            &self.shadows,
+            &viewport,
+            |renderer, viewport| {
+                self.content.as_widget().draw(
+                    tree, renderer, theme, style, layout, cursor, viewport,
+                );
+            },
+        );
     }
 
     fn overlay<'a>(

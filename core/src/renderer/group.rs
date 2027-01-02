@@ -1,5 +1,5 @@
 use crate::border;
-use crate::{Affine, Radians, Rectangle, Transformation};
+use crate::{Affine, Color, Radians, Rectangle, Shadow, Transformation};
 
 /// A part of the window that is drawn on its own, as one picture, and then laid on what is under it.
 ///
@@ -38,6 +38,13 @@ pub struct Group {
 
     /// Where the finished picture goes: `transform`.
     pub transform: Affine,
+
+    /// How the finished picture is laid on what is under it: `mix-blend-mode`.
+    pub blend: Blend,
+
+    /// Whether it is a picture of its own even if nothing else is asked of it, so
+    /// that what is blended inside of it does not see what is under it: `isolation: isolate`.
+    pub isolate: bool,
 }
 
 impl Group {
@@ -51,6 +58,24 @@ impl Group {
             filter: Filter::NONE,
             backdrop: Filter::NONE,
             transform: Affine::IDENTITY,
+            blend: Blend::Normal,
+            isolate: false,
+        }
+    }
+
+    /// A [`Group`] that lays the shadow of what is drawn inside: all of it in the
+    /// color of the shadow, moved and blurred. The thing itself is drawn after it, without the group.
+    ///
+    /// The numbers are those of `text-shadow` and `box-shadow`: a blur of `4.0` has a standard deviation
+    /// of `2.0`. That of `drop-shadow()` in CSS is the deviation itself: twice as much is the same here.
+    pub fn shadow(bounds: Rectangle, shadow: Shadow) -> Self {
+        Self {
+            opacity: shadow.color.a,
+            filter: Filter::NONE
+                .tint(shadow.color)
+                .blur(shadow.blur_radius / 2.0),
+            transform: Affine::translate(shadow.offset.x, shadow.offset.y),
+            ..Self::new(bounds)
         }
     }
 
@@ -61,11 +86,49 @@ impl Group {
             && self.filter.is_none()
             && self.backdrop.is_none()
             && self.transform == Affine::IDENTITY
+            && self.blend == Blend::Normal
+            && !self.isolate
     }
 
-    /// Whether there is nothing to see.
+    /// Whether there is nothing to see. A mask that is not seen hides everything, so it is always drawn.
     pub fn is_invisible(&self) -> bool {
-        self.opacity <= 0.0 || self.transform.inverse().is_none()
+        self.blend != Blend::Mask
+            && (self.opacity <= 0.0 || self.transform.inverse().is_none())
+    }
+
+    /// The same, for a renderer: it never gets a picture that has lost its size. Such a mask leaves as
+    /// little as one that is clear.
+    pub(super) fn drawn(self) -> Self {
+        if self.transform.inverse().is_some() {
+            return self;
+        }
+
+        Self {
+            opacity: 0.0,
+            transform: Affine::IDENTITY,
+            ..self
+        }
+    }
+
+    /// The glass of a picture that is mixed with it, as a group of its own, and the picture without it.
+    pub(super) fn parted(self) -> (Option<Self>, Self) {
+        if self.backdrop.is_none()
+            || matches!(self.blend, Blend::Normal | Blend::Mask)
+        {
+            return (None, self);
+        }
+
+        let glass = Self {
+            filter: Filter::NONE,
+            blend: Blend::Normal,
+            ..self
+        };
+        let picture = Self {
+            backdrop: Filter::NONE,
+            ..self
+        };
+
+        (Some(glass), picture)
     }
 }
 
@@ -84,6 +147,55 @@ impl std::ops::Mul<Transformation> for Group {
             ..self
         }
     }
+}
+
+/// How a picture is laid on what is under it.
+///
+/// These are the modes of the `mix-blend-mode` property of CSS, with the formulas of its specification,
+/// and [`Mask`](Self::Mask). A picture is blended with what has been drawn under it in the same
+/// [`Group`], and no further: `isolation` of CSS. Where there is nothing under it, it is laid as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Blend {
+    /// Over what is under it.
+    #[default]
+    Normal,
+    /// Darker: white changes nothing, black stays black.
+    Multiply,
+    /// Lighter: black changes nothing, white stays white.
+    Screen,
+    /// Darks darker and lights lighter, by what is under it.
+    Overlay,
+    /// The darker of the two, channel by channel.
+    Darken,
+    /// The lighter of the two, channel by channel.
+    Lighten,
+    /// What is under it gets lighter by the color on top.
+    ColorDodge,
+    /// What is under it gets darker by the color on top.
+    ColorBurn,
+    /// Darks darker and lights lighter, by the color on top.
+    HardLight,
+    /// The same, softer.
+    SoftLight,
+    /// How far the two are from each other.
+    Difference,
+    /// The same, with less contrast.
+    Exclusion,
+    /// The hue of the color on top, the rest from under it.
+    Hue,
+    /// The saturation of the color on top, the rest from under it.
+    Saturation,
+    /// The hue and saturation of the color on top, the lightness from under it: a tint.
+    Color,
+    /// The lightness of the color on top, the rest from under it.
+    Luminosity,
+    /// Both added together, as light.
+    PlusLighter,
+    /// Not a mixture: of what has been drawn in the same [`Group`], only what is under this picture stays,
+    /// as much of it as the picture is opaque. The colors of the picture are not seen. This is `mask` of
+    /// CSS and `destination-in` of its canvas.
+    Mask,
 }
 
 /// What is done to a finished picture: a blur and a change of its colors.
@@ -244,6 +356,18 @@ impl Filter {
         ])
     }
 
+    /// Everything in one color, only its shape stays. How much is seen of the
+    /// color is not taken, [`Group::opacity`] is for that. CSS has no name for it alone, it is a part
+    /// of `drop-shadow()`.
+    #[must_use]
+    pub fn tint(self, color: Color) -> Self {
+        Self {
+            color: [color.r, color.g, color.b]
+                .map(|channel| [0.0, 0.0, 0.0, channel]),
+            ..self
+        }
+    }
+
     /// How far a point spreads: past it nothing of the blur is seen.
     pub fn reach(&self) -> f32 {
         self.blur.max(0.0) * 3.0
@@ -289,4 +413,56 @@ impl std::ops::Mul<f32> for Filter {
             ..self
         }
     }
+}
+
+/// Draws `picture` as a [`Group`] with shadows by its shape: `filter: drop-shadow()`.
+/// The first shadow lies on top. They belong to the filter of the group: they are cut, faded and turned
+/// with the picture.
+///
+/// The picture is drawn once more for each shadow. It is given the part of the window it may be seen in:
+/// what is out of `viewport` may throw its shadow into it.
+pub fn draw_with_shadows<Renderer>(
+    renderer: &mut Renderer,
+    group: Group,
+    shadows: &[Shadow],
+    viewport: &Rectangle,
+    picture: impl Fn(&mut Renderer, &Rectangle),
+) where
+    Renderer: crate::Renderer,
+{
+    if shadows.is_empty() {
+        return renderer
+            .with_group(group, |renderer| picture(renderer, viewport));
+    }
+
+    let filter = group.filter;
+    let whole = Group {
+        filter: Filter::NONE,
+        ..group
+    };
+
+    renderer.with_group(whole, |renderer| {
+        // The last one lies lowest
+        for shadow in shadows.iter().rev() {
+            let mut shade = Group::shadow(group.bounds, *shadow);
+            shade.filter.blur = shade.filter.blur.hypot(filter.blur);
+            let viewport =
+                (*viewport - shadow.offset).expand(shade.filter.reach());
+
+            renderer.with_group(shade, |renderer| picture(renderer, &viewport));
+        }
+
+        // Groups lie over the layer they are in, and the picture over them
+        if filter.is_none() {
+            renderer.with_layer(*viewport, |renderer| {
+                picture(renderer, viewport);
+            });
+        } else {
+            let group = Group {
+                filter,
+                ..Group::new(group.bounds)
+            };
+            renderer.with_group(group, |renderer| picture(renderer, viewport));
+        }
+    });
 }

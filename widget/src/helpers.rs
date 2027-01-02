@@ -10,6 +10,7 @@ use crate::core::window;
 use crate::core::{Element, Length, Size, Widget};
 use crate::float::{self, Float};
 use crate::group::Group;
+use crate::mask::Mask;
 use crate::keyed;
 use crate::overlay;
 use crate::pane_grid::{self, PaneGrid};
@@ -2098,6 +2099,14 @@ pub fn group<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Group<'a, Message, Theme, Renderer> {
     Group::new(content)
+}
+
+/// Creates a new [`Mask`]: of the content only what is under the mask is seen.
+pub fn mask<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+    mask: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Mask<'a, Message, Theme, Renderer> {
+    Mask::new(content, mask)
 }
 
 /// Creates a new [`Responsive`] widget with a closure that produces its

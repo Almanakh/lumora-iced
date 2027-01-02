@@ -106,6 +106,19 @@ pub struct Area {
     pub painted: Rectangle,
 }
 
+/// A part of a frame that the next one may take as it is.
+#[derive(Debug)]
+struct Part {
+    id: u64,
+    layers: Range<usize>,
+    groups: Range<usize>,
+    // Those inside of it: they come after it.
+    parts: usize,
+    // Where it was drawn.
+    clip: Rectangle,
+    transformation: Transformation,
+}
+
 /// The layer of a group that does not cut. The bounds of its widget would cut a shadow, and the layer
 /// it is laid in cuts the picture only after it has been turned. An infinite rectangle has no edges
 /// to count with.
@@ -123,6 +136,19 @@ pub struct Stack<T: Layer> {
     // Lumora: in the order they start, and those not ended yet.
     groups: Vec<Group>,
     open: Vec<usize>,
+    // Lumora: the same of the parts, and the frame before this one.
+    parts: Vec<Part>,
+    recorded: Vec<usize>,
+    last: Last<T>,
+}
+
+/// What is left of the last frame. A part taken from it leaves empty layers.
+#[derive(Debug)]
+struct Last<T> {
+    layers: Vec<T>,
+    active_count: usize,
+    groups: Vec<Group>,
+    parts: Vec<Part>,
 }
 
 impl<T: Layer> Stack<T> {
@@ -136,6 +162,14 @@ impl<T: Layer> Stack<T> {
             active_count: 1,
             groups: vec![],
             open: vec![],
+            parts: vec![],
+            recorded: vec![],
+            last: Last {
+                layers: vec![],
+                active_count: 0,
+                groups: vec![],
+                parts: vec![],
+            },
         }
     }
 
@@ -152,6 +186,15 @@ impl<T: Layer> Stack<T> {
     #[inline]
     pub fn transformation(&self) -> Transformation {
         self.transformations.last().copied().unwrap()
+    }
+
+    /// Where the things drawn now land.
+    pub fn place(&self) -> renderer::Place {
+        renderer::Place {
+            clip: self.layers[self.current].bounds(),
+            transformation: self.transformation(),
+            groups: self.open.len(),
+        }
     }
 
     /// Pushes a new clipping region in the [`Stack`]; creating a new layer in the
@@ -212,6 +255,112 @@ impl<T: Layer> Stack<T> {
         &self.groups
     }
 
+    /// Starts a part that the next frame may take as it is. It is recorded in
+    /// layers of its own.
+    pub fn push_kept(&mut self) {
+        let clip = self.layers[self.current].bounds();
+
+        self.parts.push(Part {
+            id: 0,
+            layers: self.active_count..self.active_count,
+            groups: self.groups.len()..self.groups.len(),
+            parts: 0,
+            clip,
+            transformation: self.transformation(),
+        });
+        self.recorded.push(self.parts.len() - 1);
+        self.push_layer(clip);
+    }
+
+    /// Ends the last part. What is drawn next lies over it.
+    pub fn pop_kept(&mut self) -> renderer::Kept {
+        let kept = renderer::Kept::unique();
+
+        self.pop_clip();
+
+        if let Some(at) = self.recorded.pop() {
+            let inside = self.parts.len() - at - 1;
+            let part = &mut self.parts[at];
+            part.id = kept.id();
+            part.layers.end = self.active_count;
+            part.groups.end = self.groups.len();
+            part.parts = inside;
+        }
+        self.go_on();
+
+        kept
+    }
+
+    /// Takes a part of the last frame; `false` if it is not there or stood
+    /// under another clip or [`Transformation`].
+    pub fn reuse(&mut self, kept: &renderer::Kept) -> bool {
+        let clip = self.layers[self.current].bounds();
+        let transformation = self.transformation();
+
+        let Some(at) = self.last.parts.iter().position(|part| {
+            part.id == kept.id()
+                && part.clip == clip
+                && part.transformation == transformation
+        }) else {
+            return false;
+        };
+
+        let (layers, groups) = (
+            self.last.parts[at].layers.clone(),
+            self.last.parts[at].groups.clone(),
+        );
+        let (first_layer, first_group) = (self.active_count, self.groups.len());
+        let parent = self.open.last().copied();
+
+        for layer in &mut self.last.layers[layers.clone()] {
+            if self.active_count == self.layers.len() {
+                self.layers.push(T::default());
+            }
+            std::mem::swap(&mut self.layers[self.active_count], layer);
+            self.active_count += 1;
+        }
+
+        let moved = |range: &Range<usize>, from: usize, to: usize| {
+            range.start - from + to..range.end - from + to
+        };
+
+        for group in &self.last.groups[groups.clone()] {
+            self.groups.push(Group {
+                layers: moved(&group.layers, layers.start, first_layer),
+                parent: group
+                    .parent
+                    .filter(|parent| groups.contains(parent))
+                    .map(|parent| parent - groups.start + first_group)
+                    .or(parent),
+                ..group.clone()
+            });
+        }
+
+        for at in at..=at + self.last.parts[at].parts {
+            let part = &mut self.last.parts[at];
+
+            self.parts.push(Part {
+                // It is taken once.
+                id: std::mem::replace(&mut part.id, u64::MAX),
+                layers: moved(&part.layers, layers.start, first_layer),
+                groups: moved(&part.groups, groups.start, first_group),
+                ..*part
+            });
+        }
+        self.go_on();
+
+        true
+    }
+
+    /// The layer under a part is over: what comes next is drawn in a new one over the part.
+    fn go_on(&mut self) {
+        self.flush();
+
+        let bounds = self.layers[self.current].bounds();
+        self.push_layer(bounds);
+        let _ = self.previous.pop();
+    }
+
     /// Pushes a new [`Transformation`] in the [`Stack`].
     ///
     /// Future drawing operations will be affected by this new [`Transformation`] until
@@ -269,6 +418,12 @@ impl<T: Layer> Stack<T> {
                 }) {
                     break;
                 }
+                // Lumora: a part is taken by the next frame without its neighbours.
+                if self.parts.iter().any(|part| {
+                    part.layers.start == current || part.layers.end == current
+                }) {
+                    break;
+                }
 
                 let candidate = &self.layers[current - 1];
                 let start = candidate.start();
@@ -317,6 +472,25 @@ impl<T: Layer> Stack<T> {
     ///
     /// This will normally keep layer allocations for future drawing operations.
     pub fn reset(&mut self, new_bounds: Rectangle) {
+        // Lumora: a frame with parts in it waits for the next one.
+        if !self.parts.is_empty() || !self.last.parts.is_empty() {
+            std::mem::swap(&mut self.layers, &mut self.last.layers);
+            std::mem::swap(&mut self.groups, &mut self.last.groups);
+            std::mem::swap(&mut self.parts, &mut self.last.parts);
+            std::mem::swap(&mut self.active_count, &mut self.last.active_count);
+            self.parts.clear();
+
+            if self.layers.is_empty() {
+                self.layers.push(T::default());
+            }
+        } else if self.last.active_count > 0 {
+            // No frame asks for it any more.
+            self.last.layers.clear();
+            self.last.groups.clear();
+            self.last.active_count = 0;
+        }
+        self.recorded.clear();
+
         for layer in self.layers[..self.active_count].iter_mut() {
             layer.reset();
         }
@@ -353,7 +527,10 @@ pub fn area<T: Layer>(layers: &[T], groups: &[Group], group: usize) -> Area {
         for layer in &layers[at..other.layers.start] {
             content = join(content, layer.ink());
         }
-        content = join(content, some(area(layers, groups, inside).painted));
+        // Lumora: a mask only takes away.
+        if other.effect.blend != renderer::Blend::Mask {
+            content = join(content, some(area(layers, groups, inside).painted));
+        }
         at = other.layers.end;
     }
     for layer in &layers[at..this.layers.end] {
@@ -371,6 +548,14 @@ pub fn area<T: Layer>(layers: &[T], groups: &[Group], group: usize) -> Area {
     }
     if !effect.backdrop.is_none() {
         painted = join(painted, Some(effect.bounds));
+    }
+
+    // Lumora: what is not under a mask goes, wherever it is.
+    if effect.blend == renderer::Blend::Mask {
+        return Area {
+            content,
+            painted: this.clip,
+        };
     }
 
     Area {
@@ -393,5 +578,300 @@ fn some(area: Rectangle) -> Option<Rectangle> {
 impl<T: Layer> Default for Stack<T> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What was drawn, as numbers, each at the level 1.
+    #[derive(Debug, Default, Clone, PartialEq)]
+    struct Marks {
+        bounds: Rectangle,
+        marks: Vec<u32>,
+    }
+
+    impl Layer for Marks {
+        fn with_bounds(bounds: Rectangle) -> Self {
+            Self {
+                bounds,
+                marks: Vec::new(),
+            }
+        }
+
+        fn bounds(&self) -> Rectangle {
+            self.bounds
+        }
+
+        fn flush(&mut self) {}
+
+        fn resize(&mut self, bounds: Rectangle) {
+            self.bounds = bounds;
+        }
+
+        fn reset(&mut self) {
+            self.bounds = Rectangle::INFINITE;
+            self.marks.clear();
+        }
+
+        fn start(&self) -> usize {
+            usize::from(!self.marks.is_empty())
+        }
+
+        fn end(&self) -> usize {
+            usize::from(!self.marks.is_empty())
+        }
+
+        fn merge(&mut self, layer: &mut Self) {
+            self.marks.append(&mut layer.marks);
+        }
+    }
+
+    const WINDOW: Rectangle =
+        Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+    const INSIDE: Rectangle =
+        Rectangle::new(Point::new(20.0, 20.0), Size::new(100.0, 80.0));
+
+    fn mark(stack: &mut Stack<Marks>, mark: u32) {
+        stack.current_mut().0.marks.push(mark);
+    }
+
+    fn group(bounds: Rectangle) -> renderer::Group {
+        renderer::Group {
+            opacity: 0.5,
+            ..renderer::Group::new(bounds)
+        }
+    }
+
+    /// A part with a clip, a group and a part of its own in it.
+    fn part(stack: &mut Stack<Marks>) -> [renderer::Kept; 2] {
+        stack.push_kept();
+        mark(stack, 10);
+        stack.push_clip(INSIDE);
+        mark(stack, 11);
+        stack.pop_clip();
+        stack.push_group(group(INSIDE));
+        mark(stack, 12);
+        stack.push_kept();
+        stack.push_group(group(INSIDE));
+        mark(stack, 13);
+        stack.pop_group();
+        let inner = stack.pop_kept();
+        mark(stack, 14);
+        stack.pop_group();
+        mark(stack, 15);
+
+        [stack.pop_kept(), inner]
+    }
+
+    /// A frame with a few things before the part, in a group, and after it.
+    fn frame<R>(
+        stack: &mut Stack<Marks>,
+        before: u32,
+        part: impl FnOnce(&mut Stack<Marks>) -> R,
+    ) -> R {
+        stack.reset(WINDOW);
+        for at in 0..before {
+            stack.push_group(group(INSIDE));
+            mark(stack, at);
+            stack.pop_group();
+        }
+        stack.push_group(group(WINDOW));
+        mark(stack, 8);
+        let result = part(stack);
+        mark(stack, 20);
+        stack.pop_group();
+        mark(stack, 21);
+
+        result
+    }
+
+    /// Every mark with the cut it is drawn in and the groups round it.
+    fn shown(
+        stack: &Stack<Marks>,
+    ) -> Vec<(u32, Rectangle, Vec<(Rectangle, Rectangle)>)> {
+        let mut shown = Vec::new();
+
+        for (at, layer) in stack.iter().enumerate() {
+            let around = |group: &&Group| group.layers.contains(&at);
+            let groups: Vec<_> = (stack.groups().iter().filter(around))
+                .map(|group| (group.clip, group.effect.bounds))
+                .collect();
+
+            shown.extend(
+                (layer.marks.iter())
+                    .map(|mark| (*mark, layer.bounds, groups.clone())),
+            );
+        }
+
+        shown
+    }
+
+    /// The groups as they are numbered, each with the one it is in.
+    fn parents(stack: &Stack<Marks>) -> Vec<Option<usize>> {
+        stack.groups().iter().map(|group| group.parent).collect()
+    }
+
+    #[test]
+    fn a_part_is_drawn_again_as_it_was() {
+        for merges in [false, true] {
+            let mut stack = Stack::new();
+            let [kept, _] = frame(&mut stack, 1, part);
+
+            // Later frames have more or less before it: all its numbers are others.
+            for before in [1, 3, 0, 2] {
+                let mut anew = Stack::new();
+                let _ = frame(&mut anew, before, part);
+
+                if merges {
+                    stack.merge();
+                    anew.merge();
+                }
+                assert!(frame(&mut stack, before, |stack| stack.reuse(&kept)));
+                if merges {
+                    stack.merge();
+                }
+
+                assert_eq!(shown(&stack), shown(&anew));
+                assert_eq!(parents(&stack), parents(&anew));
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_inside_is_taken_by_itself() {
+        let mut stack = Stack::new();
+        let [_, inner] = frame(&mut stack, 2, part);
+        let around = |stack: &mut Stack<Marks>| {
+            stack.push_kept();
+            stack.push_group(group(INSIDE));
+            assert!(stack.reuse(&inner));
+            stack.pop_group();
+            stack.pop_kept()
+        };
+
+        let outer = frame(&mut stack, 0, around);
+        let marks: Vec<_> = shown(&stack).iter().map(|(at, ..)| *at).collect();
+        // What is drawn in a layer after a group lies under it.
+        assert_eq!(marks, [21, 8, 13, 20]);
+
+        assert!(frame(&mut stack, 1, |stack| stack.reuse(&outer)));
+        assert!(frame(&mut stack, 1, |stack| {
+            stack.push_group(group(INSIDE));
+            let is_taken = stack.reuse(&inner);
+            stack.pop_group();
+            is_taken
+        }));
+        let marks: Vec<_> = shown(&stack).iter().map(|(at, ..)| *at).collect();
+        assert_eq!(marks, [21, 0, 8, 20, 13]);
+    }
+
+    #[test]
+    fn a_part_is_not_drawn_where_it_did_not_stand() {
+        let fresh = || {
+            let mut stack = Stack::new();
+            let [kept, _] = frame(&mut stack, 0, part);
+            (stack, kept)
+        };
+        let count = |stack: &Stack<Marks>| shown(stack).len();
+
+        let (mut stack, kept) = fresh();
+        assert!(!frame(&mut stack, 0, |stack| {
+            stack.push_clip(INSIDE);
+            let is_taken = stack.reuse(&kept);
+            stack.pop_clip();
+            is_taken
+        }));
+        assert_eq!(count(&stack), 3, "another clip");
+
+        let (mut stack, kept) = fresh();
+        assert!(!frame(&mut stack, 0, |stack| {
+            stack.push_transformation(Transformation::translate(1.0, 0.0));
+            let is_taken = stack.reuse(&kept);
+            stack.pop_transformation();
+            is_taken
+        }));
+        assert_eq!(count(&stack), 3, "another place");
+
+        let (mut stack, kept) = fresh();
+        frame(&mut stack, 0, |_| ());
+        assert!(!frame(&mut stack, 0, |stack| stack.reuse(&kept)));
+        assert_eq!(count(&stack), 3, "it was not in the last frame");
+
+        let (mut stack, kept) = fresh();
+        let twice = frame(&mut stack, 0, |stack| {
+            [stack.reuse(&kept), stack.reuse(&kept)]
+        });
+        assert_eq!(twice, [true, false], "it is one part");
+        assert_eq!(count(&stack), 9);
+    }
+
+    #[test]
+    fn a_part_does_not_take_its_neighbours() {
+        let whole = |stack: &mut Stack<Marks>| {
+            stack.push_kept();
+            mark(stack, 10);
+            stack.pop_kept()
+        };
+        let mut stack = Stack::new();
+        stack.reset(WINDOW);
+        mark(&mut stack, 1);
+        let kept = whole(&mut stack);
+        mark(&mut stack, 2);
+        stack.merge();
+
+        stack.reset(WINDOW);
+        assert!(stack.reuse(&kept));
+        stack.merge();
+        let marks: Vec<_> = shown(&stack).iter().map(|(at, ..)| *at).collect();
+        assert_eq!(marks, [10]);
+    }
+
+    #[test]
+    fn what_is_drawn_over_a_part_finds_its_place() {
+        let moved = Transformation::translate(7.0, 5.0);
+        let mut stack = Stack::<Marks>::new();
+        stack.reset(WINDOW);
+        let plain = stack.place();
+        assert_eq!(
+            (plain.clip, plain.transformation, plain.groups),
+            (WINDOW, Transformation::IDENTITY, 0)
+        );
+
+        // A clip and a shift inside a group, as of a list that is scrolled and half gone.
+        stack.push_group(group(WINDOW));
+        stack.push_transformation(moved);
+        stack.push_clip(INSIDE);
+        mark(&mut stack, 1);
+        let place = stack.place();
+        assert_eq!(
+            (place.clip, place.transformation, place.groups),
+            (INSIDE * moved, moved, 1)
+        );
+        stack.pop_clip();
+        stack.pop_transformation();
+        stack.pop_group();
+        assert_eq!(stack.place(), plain);
+
+        // With the place alone the same is drawn later: the clip of the frame, then the shift.
+        stack.push_clip(place.clip);
+        stack.push_transformation(place.transformation);
+        let again = stack.place();
+        assert_eq!(
+            (again.clip, again.transformation),
+            (place.clip, place.transformation)
+        );
+    }
+
+    #[test]
+    fn a_frame_without_parts_is_not_held() {
+        let mut stack = Stack::new();
+        let _ = frame(&mut stack, 0, part);
+        for _ in 0..3 {
+            frame(&mut stack, 0, |_| ());
+        }
+        assert!(stack.last.layers.is_empty());
+        assert_eq!(shown(&stack).len(), 3);
     }
 }

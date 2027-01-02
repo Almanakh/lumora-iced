@@ -68,7 +68,7 @@ impl TextRenderer {
             font_system,
             atlas,
             viewport,
-            text_areas,
+            text_areas.into_iter().map(|area| (area, [].as_slice())),
             cache,
             metadata_to_depth,
         )?;
@@ -86,6 +86,9 @@ impl TextRenderer {
     }
 
     /// Adds text areas to those already added.
+    ///
+    /// Beside each of them is how far up its glyphs are drawn from their lines, in
+    /// pixels of its buffer, by the `metadata` of a glyph. Those that are not there are not raised.
     pub fn add<'a>(
         &mut self,
         device: &Device,
@@ -93,7 +96,7 @@ impl TextRenderer {
         font_system: &mut FontSystem,
         atlas: &mut TextAtlas,
         viewport: &Viewport,
-        text_areas: impl IntoIterator<Item = TextArea<'a>>,
+        text_areas: impl IntoIterator<Item = (TextArea<'a>, &'a [f32])>,
         cache: &mut SwashCache,
     ) -> Result<(), PrepareError> {
         self.add_with_depth(
@@ -121,24 +124,28 @@ impl TextRenderer {
         font_system: &mut FontSystem,
         atlas: &mut TextAtlas,
         viewport: &Viewport,
-        text_areas: impl IntoIterator<Item = TextArea<'a>>,
+        text_areas: impl IntoIterator<Item = (TextArea<'a>, &'a [f32])>,
         cache: &mut SwashCache,
         mut metadata_to_depth: impl FnMut(usize) -> f32,
     ) -> Result<(), PrepareError> {
         let resolution = viewport.resolution();
 
-        for text_area in text_areas {
+        for (text_area, shifts) in text_areas {
             let bounds_min_x = text_area.bounds.left.max(0);
             let bounds_min_y = text_area.bounds.top.max(0);
             let bounds_max_x = text_area.bounds.right.min(resolution.width as i32);
             let bounds_max_y = text_area.bounds.bottom.min(resolution.height as i32);
 
+            // A raised letter is seen also when its line is not
+            let reach = shifts.iter().fold(0.0, |most: f32, by| most.max(by.abs()));
+            let reach = (reach * text_area.scale).ceil() as i32;
+
             let is_run_visible = |run: &cosmic_text::LayoutRun| {
                 let start_y_physical = (text_area.top + (run.line_top * text_area.scale)) as i32;
                 let end_y_physical = start_y_physical + (run.line_height * text_area.scale) as i32;
 
-                start_y_physical <= text_area.bounds.bottom
-                    && text_area.bounds.top <= end_y_physical
+                start_y_physical - reach <= text_area.bounds.bottom
+                    && text_area.bounds.top <= end_y_physical + reach
             };
 
             let layout_runs = text_area
@@ -149,8 +156,12 @@ impl TextRenderer {
 
             for run in layout_runs {
                 for glyph in run.glyphs.iter() {
+                    let up = shifts.get(glyph.metadata).copied().unwrap_or(0.0);
+                    // Lumora: what is cut off a number less than zero moves a glyph down
+                    let top = text_area.top - up * text_area.scale;
+                    let top = if top < 0.0 { top.floor() } else { top };
                     let physical_glyph =
-                        glyph.physical((text_area.left, text_area.top), text_area.scale);
+                        glyph.physical((text_area.left, top), text_area.scale);
 
                     let cache_key = physical_glyph.cache_key;
 

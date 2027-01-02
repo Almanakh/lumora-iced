@@ -56,6 +56,7 @@ impl Pipeline {
             font_system.raw(),
             &mut self.glyph_cache,
             paragraph.buffer(),
+            paragraph.shifts(),
             position,
             color,
             pixels,
@@ -85,6 +86,7 @@ impl Pipeline {
             font_system.raw(),
             &mut self.glyph_cache,
             editor.buffer(),
+            &[],
             position,
             color,
             pixels,
@@ -148,6 +150,7 @@ impl Pipeline {
             font_system,
             &mut self.glyph_cache,
             &entry.buffer,
+            &[],
             Point::new(x, y),
             color,
             pixels,
@@ -173,6 +176,7 @@ impl Pipeline {
             font_system.raw(),
             &mut self.glyph_cache,
             buffer,
+            &[],
             position,
             color,
             pixels,
@@ -194,6 +198,7 @@ fn draw(
     font_system: &mut cosmic_text::FontSystem,
     glyph_cache: &mut GlyphCache,
     buffer: &cosmic_text::Buffer,
+    shifts: &[f32],
     position: Point,
     color: Color,
     pixels: &mut tiny_skia::PixmapMut<'_>,
@@ -205,7 +210,8 @@ fn draw(
     let scale_factor = transformation.scale_factor();
 
     // How far a letter may lean out of its line
-    let reach = 2.0 * buffer.metrics().font_size * scale_factor;
+    let raised = shifts.iter().fold(0.0, |most: f32, by| most.max(by.abs()));
+    let reach = (2.0 * buffer.metrics().font_size + raised) * scale_factor;
 
     let mut swash = cosmic_text::SwashCache::new();
 
@@ -222,8 +228,10 @@ fn draw(
         }
 
         for glyph in run.glyphs {
+            let up = paragraph::shift(shifts, glyph) * scale_factor;
+            let top = paragraph::whole_top(position.y - up);
             let physical_glyph =
-                glyph.physical((position.x, position.y), scale_factor);
+                glyph.physical((position.x, top), scale_factor);
 
             if let Some((buffer, placement)) = glyph_cache.allocate(
                 physical_glyph.cache_key,

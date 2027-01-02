@@ -3,8 +3,10 @@
 mod null;
 
 mod group;
+mod kept;
 
-pub use group::{Filter, Group};
+pub use group::{Blend, Filter, Group, draw_with_shadows};
+pub use kept::{Kept, Place};
 
 use crate::image;
 use crate::{
@@ -86,9 +88,49 @@ pub trait Renderer {
             return f(self);
         }
 
+        let group = group.drawn();
+
+        // Lumora: glass takes the place of what is under it, and the picture is mixed with the
+        // glass then.
+        let (glass, group) = group.parted();
+        if let Some(glass) = glass {
+            self.start_group(glass);
+            self.end_group();
+        }
+
         self.start_group(group);
         f(self);
         self.end_group();
+    }
+
+    /// Starts recording a part of the frame that may be drawn again as it is: [`Kept`].
+    ///
+    /// The part is a layer of its own: what is drawn after it lies over it.
+    fn start_kept(&mut self) {}
+
+    /// Ends recording a part started with [`start_kept`](Self::start_kept).
+    ///
+    /// Returns `None` if the renderer keeps nothing.
+    fn end_kept(&mut self) -> Option<Kept> {
+        None
+    }
+
+    /// Draws a part of the last frame again, without recording anything.
+    ///
+    /// Returns `false`, with nothing drawn, if the part is not in the last frame or stood there under
+    /// another clip or [`Transformation`]: record it anew then.
+    ///
+    /// As in any frame, the paragraphs and the editors it shows have to be alive: a renderer does not hold
+    /// them.
+    fn draw_kept(&mut self, _kept: &Kept) -> bool {
+        false
+    }
+
+    /// Where the things drawn now land in the frame.
+    ///
+    /// Returns `None` if the renderer does not say.
+    fn place(&self) -> Option<Place> {
+        None
     }
 
     /// Fills a [`Quad`] with the provided [`Background`].

@@ -3,7 +3,7 @@
 //! same numbers, in `tiny_skia/src/group.rs`: a change here is a change there.
 //!
 //! All the passes of a frame are counted in [`State::prepare`]; [`State::lay`] only runs them.
-use crate::core::renderer::{self, Filter};
+use crate::core::renderer::{self, Blend, Filter};
 use crate::core::{Rectangle, Size, Transformation};
 use crate::graphics::blur::Plan;
 use crate::graphics::layer::{self, Group};
@@ -38,6 +38,10 @@ struct Made {
     copy_over: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     lay: wgpu::RenderPipeline,
+    /// Only takes away from what is there.
+    mask: wgpu::RenderPipeline,
+    /// Added to what is there.
+    add: wgpu::RenderPipeline,
 }
 
 impl Pipeline {
@@ -148,12 +152,32 @@ impl Made {
 
         let replace = wgpu::BlendState::REPLACE;
         let over = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        let share = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::SrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let mask = wgpu::BlendState {
+            color: share,
+            alpha: share,
+        };
+        let sum = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let add = wgpu::BlendState {
+            color: sum,
+            alpha: sum,
+        };
 
         Self {
             copy: pipeline("fs_copy", replace),
             copy_over: pipeline("fs_copy", over),
             blur: pipeline("fs_blur", replace),
             lay: pipeline("fs_lay", over),
+            mask: pipeline("fs_lay", mask),
+            add: pipeline("fs_lay", add),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("iced_wgpu::group sampler"),
                 mag_filter: wgpu::FilterMode::Linear,
@@ -182,6 +206,8 @@ enum Kind {
     Copy,
     Blur,
     Lay,
+    Mask,
+    Add,
 }
 
 /// A pass: a rectangle of `to` painted with `from`.
@@ -378,7 +404,14 @@ impl State {
                 self.blurred(picture, &effect.filter, false, &mut scratch)
             });
 
-        let backdrop = if effect.backdrop.is_none() {
+        // Lumora: a picture that is mixed with what is there reads it too, where it is laid and
+        // as it is. Glass is never mixed: `with_group` lays it first.
+        let mixed = mode(effect.blend) > 0;
+        let backdrop = if mixed {
+            let under = Picture::whole(to, place.into());
+
+            Some(self.blurred(under, &Filter::NONE, true, &mut scratch))
+        } else if effect.backdrop.is_none() {
             None
         } else {
             outwards(effect.transform.around_bounds(effect.bounds))
@@ -390,7 +423,8 @@ impl State {
                 })
         };
 
-        if content.is_none() && backdrop.is_none() {
+        let mask = effect.blend == Blend::Mask;
+        if content.is_none() && (backdrop.is_none() || mixed) && !mask {
             return;
         }
 
@@ -403,6 +437,7 @@ impl State {
         uniforms.color = effect.filter.color;
         uniforms.under_color = effect.backdrop.color;
         uniforms.fine[0] = (turn.a * turn.d - turn.b * turn.c).abs().sqrt();
+        uniforms.fine[1] = f32::from(mode(effect.blend));
         uniforms.flags = [
             effect.opacity.clamp(0.0, 1.0),
             f32::from(u8::from(effect.clip)),
@@ -410,8 +445,12 @@ impl State {
             f32::from(u8::from(backdrop.is_some())),
         ];
 
-        // Both have to be something for the card: what is not there is not read.
-        let from = content.or(backdrop).expect("A picture");
+        // Both have to be something for the card: what is not there is not read. An empty mask has neither.
+        let from = content.or(backdrop).unwrap_or_else(|| {
+            let any = Rectangle::with_size(Size::new(1.0, 1.0));
+            let any = Picture::whole(to, any);
+            self.blurred(any, &Filter::NONE, true, &mut scratch)
+        });
         let under = backdrop.unwrap_or(from);
         uniforms.source = from.reading();
         uniforms.edge = EVERYWHERE;
@@ -419,7 +458,11 @@ impl State {
         uniforms.under_edge = under.edge();
 
         self.steps.push(Step {
-            kind: Kind::Lay,
+            kind: match effect.blend {
+                Blend::Mask => Kind::Mask,
+                Blend::PlusLighter => Kind::Add,
+                _ => Kind::Lay,
+            },
             from: from.place,
             under: under.place,
             to,
@@ -740,6 +783,8 @@ impl State {
                 Kind::Copy => &made.copy,
                 Kind::Blur => &made.blur,
                 Kind::Lay => &made.lay,
+                Kind::Mask => &made.mask,
+                Kind::Add => &made.add,
             };
             self.run(at, pipeline, encoder, self.view(step.to, frame));
         }
@@ -916,6 +961,29 @@ impl Uniforms {
             under_color: renderer::Filter::NONE.color,
             ..bytemuck::Zeroable::zeroed()
         }
+    }
+}
+
+/// The number of a mode in `shader/group.wgsl`, or nothing for one that does not read
+/// what is under the picture.
+fn mode(blend: Blend) -> u8 {
+    match blend {
+        Blend::Multiply => 1,
+        Blend::Screen => 2,
+        Blend::Overlay => 3,
+        Blend::Darken => 4,
+        Blend::Lighten => 5,
+        Blend::ColorDodge => 6,
+        Blend::ColorBurn => 7,
+        Blend::HardLight => 8,
+        Blend::SoftLight => 9,
+        Blend::Difference => 10,
+        Blend::Exclusion => 11,
+        Blend::Hue => 12,
+        Blend::Saturation => 13,
+        Blend::Color => 14,
+        Blend::Luminosity => 15,
+        _ => 0,
     }
 }
 

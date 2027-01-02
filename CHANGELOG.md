@@ -6,6 +6,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Everything from `[0.14.0]` down is the change log of iced. Above it is that of lumora-iced, a fork of it.
 
+## lumora-iced 0.14.2 - 2027-01-02
+
+### Added
+- `Font::letter_spacing`: room between letters, in parts of their size, `letter-spacing` of CSS. It is a part of the font, so it works wherever there is one: in a text, a field, a canvas. Signs made of two letters, such as "fi", come apart then, as in a browser. If you write a `Font` with all of its fields, add `..Font::DEFAULT`.
+- `Span::baseline_shift`: a piece of a rich text over its line or under it, `<sup>` and `<sub>` of HTML. The line gets no higher.
+- `Text::shadow` and `Rich::shadow`: shadows of the letters, `text-shadow`, with a blur and as many as you like.
+- `Group::shadow` and `Filter::tint`: the same for a widget of your own, and `widget::text::draw_with_shadows` for one that draws words.
+- `Group::blend` with `Blend`, and `.blend()` of the widget `group`: how a part of the window is laid on what is under it, `mix-blend-mode` of CSS with all of its sixteen modes and `plus-lighter`. `Group::isolate` and `.isolate()`: what is blended inside does not see what is under, `isolation: isolate`.
+- `widget::mask`: a widget seen only where another one is, `mask` of CSS. `widget::clip_path`: one cut by a path, and not pressed where it is cut, `clip-path`; it needs the feature `canvas`.
+- `.drop_shadow()` of the widget `group`, and `renderer::draw_with_shadows` for one of your own: a shadow by the shape of what is seen, `filter: drop-shadow()`.
+- `Renderer::start_kept`, `end_kept` and `draw_kept`: a part of a frame is recorded once and drawn again in the next frames as it is, with its layers and groups. All three have an answer of their own, so a renderer of yours needs no change: it keeps nothing, and the part is recorded every time.
+- `Renderer::place` tells where the things drawn now land in the frame: the clip, the transformation and how many groups are open. What changes in every frame, such as a light, can be drawn by it over a part that is kept. It has an answer of its own too.
+
+### Changed
+- `tiny-skia`: a group, a blur and a backdrop take three to seven times less of the processor: a window with a frosted plate of 400 × 300 took 36 ms in our measure and takes 7. The picture is the same.
+
+### Fixed
+- A rich text with a smaller piece in it had its lines lower than the same text without it.
+- `Alignment::Justified`: lines went to the end of the longest of them and not to the edge of their room.
+- A text that began over the edge of the window, between two pixels, stood a pixel lower than it should.
+- `Rich`: the ground of a piece could lie over the line under the piece before it.
+- `wgpu`: a gradient goes evenly from one color to the next, as it does without a graphics card and in `linear-gradient` of CSS. It was slow near each of its colors.
+
 ## lumora-iced 0.14.1 - 2027-01-01
 What has a number is taken from the version iced's authors are working on: it is the number of their commit. The rest is ours.
 

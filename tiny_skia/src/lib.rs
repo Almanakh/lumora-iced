@@ -408,10 +408,11 @@ fn draw_group(
                 },
             );
 
-            Some(
-                group::Picture::content(picture.as_ref(), content.position())
-                    .filtered(&effect.filter),
-            )
+            Some(group::Picture::content(
+                picture,
+                content.position(),
+                &effect.filter,
+            ))
         });
 
     let backdrop = if effect.backdrop.is_none() {
@@ -420,8 +421,9 @@ fn draw_group(
         group::Picture::backdrop(
             pixels.as_ref(),
             effect.transform.around_bounds(effect.bounds),
+            place,
+            &effect.backdrop,
         )
-        .map(|under| under.filtered(&effect.backdrop))
     };
 
     group::lay(pixels, place, &effect, content.as_ref(), backdrop.as_ref());
@@ -465,6 +467,22 @@ impl core::Renderer for Renderer {
 
     fn end_group(&mut self) {
         self.layers.pop_group();
+    }
+
+    fn start_kept(&mut self) {
+        self.layers.push_kept();
+    }
+
+    fn end_kept(&mut self) -> Option<renderer::Kept> {
+        Some(self.layers.pop_kept())
+    }
+
+    fn draw_kept(&mut self, kept: &renderer::Kept) -> bool {
+        self.layers.reuse(kept)
+    }
+
+    fn place(&self) -> Option<renderer::Place> {
+        Some(self.layers.place())
     }
 
     fn start_transformation(&mut self, transformation: Transformation) {

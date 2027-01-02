@@ -12,7 +12,9 @@ pub use cosmic_text;
 use crate::core::alignment;
 use crate::core::font::{self, Font};
 use crate::core::text::{Alignment, Shaping, Wrapping};
-use crate::core::{Color, Pixels, Point, Rectangle, Size, Transformation};
+use crate::core::{
+    Color, Pixels, Point, Rectangle, Size, Transformation, Vector,
+};
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -80,7 +82,7 @@ impl Text {
                 clip_bounds,
                 transformation,
                 ..
-            } => Rectangle::new(*position, paragraph.min_bounds)
+            } => (paragraph.ink() + Vector::new(position.x, position.y))
                 .intersection(clip_bounds)
                 .map(|bounds| bounds * *transformation),
             Text::Editor {
@@ -231,8 +233,18 @@ pub fn align(
     font_system: &mut cosmic_text::FontSystem,
     alignment: Alignment,
 ) -> Size {
-    let (min_bounds, has_rtl) = measure(buffer);
+    let (mut min_bounds, has_rtl) = measure(buffer);
     let mut needs_relayout = has_rtl;
+
+    // Lumora: lines that were broken where the room ends go to its edge, and not to that
+    // of the longest of them: two columns side by side had each its own.
+    if alignment == Alignment::Justified
+        && let Some(width) = buffer.size().0.filter(|width| width.is_finite())
+        && (buffer.lines.iter())
+            .any(|line| line.layout_opt().is_some_and(|rows| rows.len() > 1))
+    {
+        min_bounds.width = min_bounds.width.max(width);
+    }
 
     if let Some(align) = to_align(alignment) {
         let has_multiple_lines = buffer.lines.len() > 1
@@ -267,11 +279,26 @@ pub fn align(
 
 /// Returns the attributes of the given [`Font`].
 pub fn to_attributes(font: Font) -> cosmic_text::Attrs<'static> {
-    cosmic_text::Attrs::new()
+    let attributes = cosmic_text::Attrs::new()
         .family(to_family(font.family))
         .weight(to_weight(font.weight))
         .stretch(to_stretch(font.stretch))
-        .style(to_style(font.style))
+        .style(to_style(font.style));
+
+    if font.letter_spacing == font::Em::ZERO {
+        return attributes;
+    }
+
+    // Lumora: the room goes after every letter, and a sign of two letters is one for
+    // the font. A browser draws them apart then.
+    let mut features = cosmic_text::FontFeatures::new();
+    let _ = features
+        .disable(cosmic_text::FeatureTag::STANDARD_LIGATURES)
+        .disable(cosmic_text::FeatureTag::CONTEXTUAL_LIGATURES);
+
+    attributes
+        .letter_spacing(font.letter_spacing.get())
+        .font_features(features)
 }
 
 fn to_family(family: font::Family) -> cosmic_text::Family<'static> {

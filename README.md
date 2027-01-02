@@ -70,7 +70,11 @@ fn view<'a>() -> Element<'a, ()> {
 | `opacity` | `.opacity(0.4)` |
 | `filter: blur() brightness() contrast() saturate() grayscale() sepia() invert() hue-rotate()` | `.filter(Filter::NONE.blur(4.0).sepia(1.0))` |
 | `backdrop-filter` | `.backdrop(…)` |
+| `filter: drop-shadow()` | `.drop_shadow(Shadow { … })`: by the shape of what is seen; `blur_radius` is twice the number of CSS |
+| `mix-blend-mode`, `isolation: isolate` | `.blend(Blend::Multiply)`, `.isolate()` |
 | `clip-path: inset(0 round 12px)` | `.clip(true).radius(12)` |
+| `clip-path: circle()`, `polygon()`, `path()` | `clip_path(content, \|size\| Path::circle(…))`, with the feature `canvas` |
+| `mask` | `mask(content, mask)`: any widget, seen or not seen by how opaque it is |
 | `transform: translate() rotate() scale() skew()` | `.translate(…)`, `.rotate(…)`, `.scale(…)`, `.transform(Affine::skew(…))` |
 | `transform-origin` | `.origin([0.0, 1.0])` |
 
@@ -92,10 +96,11 @@ Besides:
 
 ## What to know
 
-- A blur is dear without a graphics card: some 30 ms for a frosted plate of 400 × 300. With a card it is
-  cheap. A `group` that changes nothing costs nothing.
+- A blur takes time without a graphics card: some 5 ms for a frosted plate of 400 × 300, 30 ms for one of
+  1000 × 700, each time something changes under it. With a card it is cheap. A `group` that changes nothing costs nothing.
 - A group is a picture: `scale` above 1 makes it softer, it is not drawn anew. For that iced has `float`.
-- There are no blend modes and no masks yet.
+- What is blended or cut is a picture too. On a graphics card the edge of a path is smooth when the application is set
+  to `antialiasing`, as on any canvas.
 - The version follows iced: 0.14.x is iced 0.14. It is built on commit `df71aa93` of their branch 0.14.
 
 Rust 1.88 or newer. The rest is as in iced: its [documentation](https://docs.rs/iced/0.14),

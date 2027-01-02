@@ -131,7 +131,8 @@ fn gradient(
         let next_offset = offsets_arr[i + 1];
 
         if (coord_offset <= next_offset) {
-            let factor = smoothstep(curr_offset, next_offset, coord_offset);
+            // Lumora: evenly from one color to the next, as the processor and a browser go.
+            let factor = (coord_offset - curr_offset) / max(next_offset - curr_offset, 0.000001);
 
             return interpolate_color(colors_arr[i], colors_arr[i + 1], factor) + noise;
         }

@@ -1,6 +1,7 @@
 //! Draw paragraphs.
 use crate::core;
 use crate::core::alignment;
+use crate::core::font::Em;
 use crate::core::text::{
     Alignment, Hit, LineHeight, Shaping, Span, Text, Wrapping,
 };
@@ -25,6 +26,8 @@ struct Internal {
     bounds: Size,
     min_bounds: Size,
     version: text::Version,
+    // Lumora: how far every span is raised, in pixels. Empty when none is.
+    shifts: Vec<f32>,
 }
 
 impl Paragraph {
@@ -51,7 +54,14 @@ impl Paragraph {
             min_bounds: paragraph.min_bounds,
             align_x: paragraph.align_x,
             align_y: paragraph.align_y,
+            overhang: paragraph.overhang(),
         }
+    }
+
+    /// How far every span is raised over its line, in pixels, by the
+    /// `metadata` of a glyph. A span that is not here is not raised: see [`shift`].
+    pub fn shifts(&self) -> &[f32] {
+        &self.internal().shifts
     }
 
     fn internal(&self) -> &Arc<Internal> {
@@ -105,6 +115,7 @@ impl core::text::Paragraph for Paragraph {
             bounds: text.bounds,
             min_bounds,
             version: font_system.version(),
+            shifts: Vec::new(),
         }))
     }
 
@@ -130,24 +141,30 @@ impl core::text::Paragraph for Paragraph {
 
         buffer.set_wrap(font_system.raw(), text::to_wrap(text.wrapping));
 
+        // Lumora: a line is as high as the highest of the spans that say how high they are,
+        // and a text with a smaller span had lower lines. So all of them say it once one does.
+        let same_height = text
+            .content
+            .iter()
+            .all(|span| span.size.is_none() && span.line_height.is_none());
+
         buffer.set_rich_text(
             font_system.raw(),
             text.content.iter().enumerate().map(|(i, span)| {
                 let attrs = text::to_attributes(span.font.unwrap_or(text.font));
 
-                let attrs = match (span.size, span.line_height) {
-                    (None, None) => attrs,
-                    _ => {
-                        let size = span.size.unwrap_or(text.size);
+                let attrs = if same_height {
+                    attrs
+                } else {
+                    let size = span.size.unwrap_or(text.size);
 
-                        attrs.metrics(cosmic_text::Metrics::new(
-                            size.into(),
-                            span.line_height
-                                .unwrap_or(text.line_height)
-                                .to_absolute(size)
-                                .into(),
-                        ))
-                    }
+                    attrs.metrics(cosmic_text::Metrics::new(
+                        size.into(),
+                        span.line_height
+                            .unwrap_or(text.line_height)
+                            .to_absolute(size)
+                            .into(),
+                    ))
                 };
 
                 let attrs = if let Some(color) = span.color {
@@ -176,6 +193,21 @@ impl core::text::Paragraph for Paragraph {
             bounds: text.bounds,
             min_bounds,
             version: font_system.version(),
+            shifts: if text
+                .content
+                .iter()
+                .all(|span| span.baseline_shift == Em::ZERO)
+            {
+                Vec::new()
+            } else {
+                text.content
+                    .iter()
+                    .map(|span| {
+                        span.baseline_shift
+                            .to_absolute(span.size.unwrap_or(text.size))
+                    })
+                    .collect()
+            },
         }))
     }
 
@@ -318,7 +350,7 @@ impl core::text::Paragraph for Paragraph {
             .take_while(|(_, _, glyph)| glyph.metadata == index);
 
         for (line_top, line_height, glyph) in glyphs {
-            let y = line_top + glyph.y;
+            let y = line_top + glyph.y - shift(&internal.shifts, glyph);
 
             let new_bounds = || {
                 Rectangle::new(
@@ -386,7 +418,9 @@ impl core::text::Paragraph for Paragraph {
 
         Some(Point::new(
             glyph.x + glyph.x_offset * glyph.font_size + advance,
-            glyph.y - glyph.y_offset * glyph.font_size,
+            glyph.y
+                - glyph.y_offset * glyph.font_size
+                - shift(&self.internal().shifts, glyph),
         ))
     }
 }
@@ -421,7 +455,30 @@ impl PartialEq for Internal {
             && self.bounds == other.bounds
             && self.min_bounds == other.min_bounds
             && self.buffer.metrics() == other.buffer.metrics()
+            && self.shifts == other.shifts
     }
+}
+
+impl Internal {
+    /// How far the raised letters may come out of the text above and below it.
+    fn overhang(&self) -> (f32, f32) {
+        self.shifts.iter().fold((0.0, 0.0), |(up, down), shift| {
+            (up.max(*shift), down.max(-*shift))
+        })
+    }
+}
+
+/// How far up a glyph is drawn from its line, with the
+/// [`shifts`](Paragraph::shifts) of its [`Paragraph`].
+pub fn shift(shifts: &[f32], glyph: &cosmic_text::LayoutGlyph) -> f32 {
+    shifts.get(glyph.metadata).copied().unwrap_or(0.0)
+}
+
+/// The top of a text that begins over the edge of the picture it is drawn to. Glyphs
+/// stand on whole pixels, and what is cut off a number less than zero moves them down, not up: such a
+/// text stood a pixel lower than the same one further down.
+pub fn whole_top(top: f32) -> f32 {
+    if top < 0.0 { top.floor() } else { top }
 }
 
 impl Default for Internal {
@@ -439,6 +496,7 @@ impl Default for Internal {
             bounds: Size::ZERO,
             min_bounds: Size::ZERO,
             version: text::Version::default(),
+            shifts: Vec::new(),
         }
     }
 }
@@ -453,12 +511,26 @@ pub struct Weak {
     pub align_x: Alignment,
     /// The vertical alignment of the [`Paragraph`].
     pub align_y: alignment::Vertical,
+    overhang: (f32, f32),
 }
 
 impl Weak {
     /// Tries to update the reference into a [`Paragraph`].
     pub fn upgrade(&self) -> Option<Paragraph> {
         self.raw.upgrade().map(Paragraph)
+    }
+
+    /// Where its letters are, from its corner. Raised ones may come out of
+    /// [`min_bounds`](Self::min_bounds).
+    pub fn ink(&self) -> Rectangle {
+        let (up, down) = self.overhang;
+
+        Rectangle {
+            x: 0.0,
+            y: -up,
+            width: self.min_bounds.width,
+            height: self.min_bounds.height + up + down,
+        }
     }
 }
 

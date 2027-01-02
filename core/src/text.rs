@@ -8,6 +8,7 @@ pub use highlighter::Highlighter;
 pub use paragraph::Paragraph;
 
 use crate::alignment;
+use crate::font::Em;
 use crate::{
     Background, Border, Color, Padding, Pixels, Point, Rectangle, Size,
 };
@@ -399,6 +400,11 @@ pub struct Span<'a, Link = (), Font = crate::Font> {
     pub underline: bool,
     /// Whether the [`Span`] should be struck through or not.
     pub strikethrough: bool,
+    /// How far the [`Span`] is raised over the line the others stand on, in
+    /// shares of its own size. Less than zero lowers it.
+    ///
+    /// The height of the line does not change.
+    pub baseline_shift: Em,
 }
 
 /// A text highlight.
@@ -546,6 +552,16 @@ impl<'a, Link, Font> Span<'a, Link, Font> {
         self
     }
 
+    /// Raises the [`Span`] over the line the others stand on, in shares of its
+    /// own size, or lowers it: `baseline-shift`. The line stays as high as it was.
+    ///
+    /// Three quarters of the size of the text with a shift of `0.5` are the `<sup>` of a page whose
+    /// lines are even, and with `-0.25` the `<sub>` of it.
+    pub fn baseline_shift(mut self, shift: impl Into<Em>) -> Self {
+        self.baseline_shift = shift.into();
+        self
+    }
+
     /// Turns the [`Span`] into a static one.
     pub fn to_static(self) -> Span<'static, Link, Font> {
         Span {
@@ -559,6 +575,7 @@ impl<'a, Link, Font> Span<'a, Link, Font> {
             padding: self.padding,
             underline: self.underline,
             strikethrough: self.strikethrough,
+            baseline_shift: self.baseline_shift,
         }
     }
 }
@@ -576,6 +593,7 @@ impl<Link, Font> Default for Span<'_, Link, Font> {
             padding: Padding::default(),
             underline: false,
             strikethrough: false,
+            baseline_shift: Em::ZERO,
         }
     }
 }
@@ -593,6 +611,7 @@ impl<Link, Font: PartialEq> PartialEq for Span<'_, Link, Font> {
             && self.line_height == other.line_height
             && self.font == other.font
             && self.color == other.color
+            && self.baseline_shift == other.baseline_shift
     }
 }
 
